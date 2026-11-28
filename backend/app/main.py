@@ -134,6 +134,10 @@ async def guard(request: Request, call_next):
         response.headers["Strict-Transport-Security"] = "max-age=31536000"
     if path.startswith("/api/"):
         response.headers.setdefault("Cache-Control", "no-store")
+    elif path.startswith("/static/"):
+        # Revalidate on every load (cheap 304 via ETag) so a new deploy is picked up immediately;
+        # without this, browsers heuristically reuse stale JS/CSS for hours after a release.
+        response.headers.setdefault("Cache-Control", "no-cache")
     return response
 
 

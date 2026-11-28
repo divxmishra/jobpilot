@@ -437,3 +437,9 @@ def test_ai_gemini_then_groq_fallback(fresh, monkeypatch):
     assert t["ok"] is True and t["providers"] == {"gemini": "failed (RuntimeError)", "groq": "ok"}
     fresh.put("/api/settings/ai", json={"enabled": False})  # users can still switch it off
     assert fresh.get("/api/settings").json()["ai_status"]["active"] is False
+
+
+def test_static_assets_revalidate_so_deploys_show_immediately(fresh):
+    r = fresh.get("/static/js/main.js")
+    assert r.status_code == 200 and r.headers.get("cache-control") == "no-cache" and r.headers.get("etag")
+    assert fresh.get("/static/js/main.js", headers={"If-None-Match": r.headers["etag"]}).status_code == 304

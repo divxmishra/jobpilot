@@ -22,7 +22,7 @@ with httpx.Client(timeout=90, follow_redirects=False) as c:
     check("anonymous session", s.get("authenticated") is False and "config" in s)
     cfg = s["config"]
     check("payments disabled", cfg.get("payments_enabled") is False)
-    check("registration closed while storage is ephemeral", cfg.get("registration_open") is False, str(cfg.get("registration_open")))
+    check("public registration open (admin can close it)", cfg.get("registration_open") is True, str(cfg.get("registration_open")))
     check("user API protected (401)", c.get(BASE + "/api/dashboard").status_code == 401)
     check("profile data protected (401)", c.get(BASE + "/api/profile").status_code == 401)
     check("admin API protected", c.get(BASE + "/api/admin/overview").status_code in (401, 403))
