@@ -366,14 +366,18 @@ def test_csrf_header_required(fresh):
         assert raw.get("/api/dashboard").status_code == 401
 
 
-def test_production_closes_registration_without_persistent_storage(fresh, monkeypatch):
+def test_registration_open_by_default_in_production_and_admin_can_close(fresh, monkeypatch):
+    """Regression: the old 'automatic' default silently closed sign-ups on ephemeral production storage (Render)."""
     from app.config import settings
+    from app.services import entitlements
     monkeypatch.setattr(settings, "env", "production")
     monkeypatch.setattr(settings, "persistent_storage", False)
-    cfg = fresh.get("/api/public/config").json()
-    assert cfg["registration_open"] is False
-    r = fresh.post("/api/auth/register", json={"email": "x@example.com", "password": "abc-12345678", "accept_terms": True})
-    assert r.status_code == 403
+    assert fresh.get("/api/public/config").json()["registration_open"] is True
+    entitlements.save_system({"registration_open": None})  # legacy stored value no longer means "closed"
+    assert fresh.get("/api/public/config").json()["registration_open"] is True
+    entitlements.save_system({"registration_open": False})
+    r = fresh.post("/api/auth/register", json={"email": "x@example.com", "password": "abc-12345678", "name": "X", "accept_terms": True})
+    assert r.status_code == 403 and r.json()["code"] == "registration_closed"
 
 
 def test_no_secrets_in_frontend():
@@ -400,3 +404,36 @@ def test_reports_written(fresh):
     assert "Hard eligibility gates" in rep and "Score breakdown" in rep
     assert (owner_dir / "jobs" / job["id"] / "job.json").exists()
     assert list((settings.data_dir / "audit").glob("*.jsonl"))
+
+
+def test_ai_gemini_then_groq_fallback(fresh, monkeypatch):
+    """AI_PROVIDER=gemini,groq: a rate-limited Gemini call falls back to Groq; only verbatim-quoted output is used."""
+    from app import db
+    from app.config import settings
+    from app.context import as_user
+    from app.services import ai, auth
+    monkeypatch.setattr(settings, "ai_providers", ["gemini", "groq"])
+    monkeypatch.setattr(settings, "ai_provider", "gemini,groq")
+    monkeypatch.setattr(settings, "gemini_api_key", "test-gemini-key")
+    monkeypatch.setattr(settings, "groq_api_key", "test-groq-key")
+    calls = []
+
+    def fake_call(system, user, provider):
+        calls.append(provider)
+        if provider == "gemini":
+            raise RuntimeError("rate limited by provider (429)")
+        return '{"required_skills": [{"skill": "Celery", "quote": "Experience with Celery queues"}]}', 120, 30
+    monkeypatch.setattr(ai, "_call", fake_call)
+    st = fresh.get("/api/settings").json()["ai_status"]
+    assert st["providers_ready"] == ["gemini", "groq"] and st["active"] is True  # on by default once keys exist
+    req = {"required_skills": [], "preferred_skills": [], "confidence": "low", "method": "deterministic-v1"}
+    with as_user(auth.get_user(1)):
+        out = ai.refine_requirements({"description": "We need Experience with Celery queues and Python."}, req)
+    assert calls == ["gemini", "groq"]
+    assert [s["skill"] for s in out["required_skills"]] == ["Celery"]
+    rows = db.query("SELECT provider, ok FROM ai_usage ORDER BY id")
+    assert ("gemini", 0) in [(r["provider"], r["ok"]) for r in rows] and ("groq", 1) in [(r["provider"], r["ok"]) for r in rows]
+    t = fresh.post("/api/settings/ai/test").json()
+    assert t["ok"] is True and t["providers"] == {"gemini": "failed (RuntimeError)", "groq": "ok"}
+    fresh.put("/api/settings/ai", json={"enabled": False})  # users can still switch it off
+    assert fresh.get("/api/settings").json()["ai_status"]["active"] is False

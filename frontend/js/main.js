@@ -83,8 +83,20 @@ document.addEventListener("click", (e) => {
   if (!a || a.target === "_blank" || a.hasAttribute("download") || e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
   const href = a.getAttribute("href");
   if (href.startsWith("/admin")) return; // separate admin application
-  if (href.startsWith("/") && !href.startsWith("/api/") && !href.startsWith("/static/")) { e.preventDefault(); navigate(href); }
+  if (href.startsWith("/") && !href.startsWith("/api/") && !href.startsWith("/static/")) {
+    e.preventDefault();
+    const [p, hash] = href.split("#");
+    if (hash && (p || "/") === location.pathname) { history.pushState({}, "", href); scrollToHash(); return; }
+    navigate(href);
+  }
 });
+
+function scrollToHash() {
+  const el = location.hash && document.getElementById(decodeURIComponent(location.hash.slice(1)));
+  if (!el) return false;
+  el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
+  return true;
+}
 
 export async function refreshSession() {
   state.session = await get("/api/session");
@@ -131,9 +143,11 @@ async function paintBanners() {
       h("strong", null, a.title), a.body ? h("span", null, " — ", a.body) : null)));
   } catch { /* banners are best-effort */ }
   const u = state.session?.user;
-  if (u && !u.email_verified && state.session.config?.email_enabled) {
-    bannerEl.append(h("div", { class: "banner warn" }, icon("mail", 16), "Please verify your email address.",
-      h("button", { class: "btn btn-sm", onclick: async () => { try { await post("/api/auth/resend-verification"); toast("Verification email sent", "success"); } catch (e) { toast(e.message, "error"); } } }, "Resend email")));
+  if (u && !u.email_verified && state.session.config?.email_enabled && !sessionStorage.getItem("jp-verify-dismissed")) {
+    const bar = h("div", { class: "banner subtle", role: "status" }, icon("mail", 16), h("span", null, `Confirm your email (${u.email}) using the link we sent you.`),
+      h("button", { class: "btn btn-sm", onclick: async (e) => { try { const r = await post("/api/auth/resend-verification"); toast(r.already_verified ? "Your email is already verified" : "Verification email sent", "success"); e.target.disabled = true; } catch (er) { toast(er.message, "error"); } } }, "Resend email"),
+      h("button", { class: "btn btn-ghost btn-icon btn-sm", "aria-label": "Dismiss for now", onclick: () => { sessionStorage.setItem("jp-verify-dismissed", "1"); bar.remove(); } }, icon("x", 14)));
+    bannerEl.append(bar);
   }
 }
 
@@ -324,7 +338,7 @@ async function route() {
     if (token === state.navToken) state.cleanup = typeof cleanup === "function" ? cleanup : null;
     if (state.navigated && isApp) contentEl.focus({ preventScroll: true });
     state.navigated = true;
-    window.scrollTo(0, 0);
+    if (!scrollToHash()) window.scrollTo(0, 0);
   } catch (e) {
     if (token !== state.navToken) return;
     console.error(e);

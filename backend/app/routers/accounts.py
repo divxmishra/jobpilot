@@ -23,9 +23,10 @@ def _ip(request: Request) -> str | None:
     return fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else None)
 
 
-def _set_cookie(resp: Response, token: str) -> None:
-    resp.set_cookie(COOKIE, token, max_age=auth.SESSION_IDLE_DAYS * 86400, httponly=True, secure=settings.cookie_secure,
-                    samesite="lax", path="/")
+def _set_cookie(resp: Response, token: str, remember: bool = True) -> None:
+    # remember=False -> browser-session cookie (cleared when the browser closes) plus a short server-side idle expiry
+    resp.set_cookie(COOKIE, token, max_age=auth.SESSION_IDLE_DAYS * 86400 if remember else None, httponly=True,
+                    secure=settings.cookie_secure, samesite="lax", path="/")
 
 
 def _base_url(request: Request) -> str:
@@ -115,28 +116,50 @@ def session(request: Request):
 class RegisterIn(BaseModel):
     email: str = Field(max_length=200)
     password: str = Field(max_length=200)
+    confirm_password: str | None = Field(default=None, max_length=200)
     name: str | None = Field(default=None, max_length=120)
     accept_terms: bool = False
+
+
+def _err(status: int, message: str, code: str) -> JSONResponse:
+    return JSONResponse({"detail": message, "code": code}, status_code=status)
 
 
 @router.post("/api/auth/register")
 def register(body: RegisterIn, request: Request, response: Response):
     if not entitlements.registration_open():
-        raise HTTPException(403, "New registrations are currently closed.")
-    if not body.accept_terms:
-        raise HTTPException(422, "Please accept the terms and privacy policy to create an account")
+        return _err(403, "New registrations are currently closed. Existing users can still sign in.", "registration_closed")
     ip = _ip(request)
     if auth.too_many_attempts(ip, None, limit_ip=10, window_min=60):
-        raise HTTPException(429, "Too many attempts. Please try again later.")
-    auth.record_attempt(ip, None, False)
-    user = auth.create_user(body.email, body.password, body.name)
+        raise HTTPException(429, "Too many sign-up attempts from this network. Please try again in an hour.")
+    auth.record_attempt(ip, None, False)  # every attempt counts toward the per-IP sign-up limit
+    name, email = (body.name or "").strip(), body.email.strip().lower()
+    if not name:
+        raise HTTPException(422, "Enter your full name")
+    if not auth.EMAIL_RE.match(email):
+        raise HTTPException(422, "Enter a valid email address")
+    probs = auth.password_problems(body.password, email)
+    if probs:
+        raise HTTPException(422, "; ".join(probs))
+    if body.confirm_password is not None and body.confirm_password != body.password:
+        raise HTTPException(422, "Passwords don't match")
+    if not body.accept_terms:
+        raise HTTPException(422, "Please accept the terms and privacy policy to create an account")
+    if auth.get_user_by_email(email):
+        return _err(409, "An account with this email already exists.", "email_exists")
+    try:
+        user = auth.create_user(email, body.password, name)
+    except ValueError as e:  # e.g. a concurrent request created the same email first
+        if "already exists" in str(e):
+            return _err(409, "An account with this email already exists.", "email_exists")
+        raise
     token = auth.create_session(user["id"], request.headers.get("user-agent"), ip)
     _set_cookie(response, token)
     from ..context import as_user
     with as_user(user):
         tracking.event("registration", feature="auth", meta={"method": "email"})
         _send_verification(user, request)
-    return {"ok": True, "user": auth.public_user(auth.get_user(user["id"]))}
+    return {"ok": True, "user": auth.public_user(auth.get_user(user["id"])), "next": "/app/setup"}
 
 
 def _send_verification(user: dict, request: Request) -> bool:
@@ -151,11 +174,14 @@ def _send_verification(user: dict, request: Request) -> bool:
 class LoginIn(BaseModel):
     email: str = Field(max_length=200)
     password: str = Field(max_length=200)
+    remember: bool = True
 
 
 @router.post("/api/auth/login")
 def login(body: LoginIn, request: Request, response: Response):
     ip, email = _ip(request), body.email.strip().lower()
+    if not auth.EMAIL_RE.match(email):
+        raise HTTPException(422, "Enter a valid email address")
     if auth.too_many_attempts(ip, email):
         raise HTTPException(429, "Too many failed attempts. Please wait 15 minutes or reset your password.")
     user = auth.get_user_by_email(email)
@@ -166,8 +192,8 @@ def login(body: LoginIn, request: Request, response: Response):
         auth.record_attempt(ip, email, False)
         raise HTTPException(403, "This account is suspended. Contact support if you think this is a mistake.")
     auth.record_attempt(ip, email, True)
-    token = auth.create_session(user["id"], request.headers.get("user-agent"), ip)
-    _set_cookie(response, token)
+    token = auth.create_session(user["id"], request.headers.get("user-agent"), ip, remember=body.remember)
+    _set_cookie(response, token, body.remember)
     from ..context import as_user
     with as_user(user):
         tracking.event("login", feature="auth", meta={"method": "password"})
@@ -201,9 +227,16 @@ def resend_verification(request: Request):
     u = current_user()
     if not u:
         raise HTTPException(401, "Sign in required")
+    if u.get("email_verified"):
+        return {"ok": True, "already_verified": True}
     if not emailer.configured():
         raise HTTPException(409, "Email delivery isn't configured on this server yet, so verification emails can't be sent.")
-    _send_verification(u, request)
+    key = u["email"] + "#verify"
+    if auth.too_many_attempts(None, key, limit_email=3, window_min=60):
+        raise HTTPException(429, "Verification email already sent several times. Please check your inbox and try again in an hour.")
+    auth.record_attempt(None, key, False)
+    if not _send_verification(u, request):
+        raise HTTPException(502, "The verification email couldn't be sent. Please try again later.")
     return {"ok": True}
 
 
@@ -213,14 +246,15 @@ class ForgotIn(BaseModel):
 
 @router.post("/api/auth/forgot-password")
 def forgot(body: ForgotIn, request: Request):
-    ip = _ip(request)
-    if auth.too_many_attempts(ip, None, limit_ip=10, window_min=60):
-        raise HTTPException(429, "Too many requests. Please try again later.")
-    auth.record_attempt(ip, None, False)
+    ip, email = _ip(request), body.email.strip().lower()
+    key = email + "#reset"
+    if auth.too_many_attempts(ip, key, limit_ip=10, limit_email=3, window_min=60):
+        raise HTTPException(429, "Too many reset requests. Please try again in an hour.")
+    auth.record_attempt(ip, key, False)
     if not emailer.configured():
         return {"ok": False, "email_enabled": False,
                 "message": "Password reset by email isn't available yet. Contact support and an administrator can send you a secure reset link."}
-    user = auth.get_user_by_email(body.email)
+    user = auth.get_user_by_email(email) if auth.EMAIL_RE.match(email) else None
     if user and user["status"] == "active":
         tok = auth.issue_token(user["id"], "reset_password", 60)
         emailer.send(user["email"], "Reset your JobPilot password",
@@ -232,6 +266,7 @@ def forgot(body: ForgotIn, request: Request):
 class ResetIn(BaseModel):
     token: str = Field(max_length=200)
     password: str = Field(max_length=200)
+    confirm_password: str | None = Field(default=None, max_length=200)
 
 
 @router.post("/api/auth/reset-password")
@@ -239,6 +274,8 @@ def reset_password(body: ResetIn):
     probs = auth.password_problems(body.password)
     if probs:
         raise HTTPException(422, "; ".join(probs))
+    if body.confirm_password is not None and body.confirm_password != body.password:
+        raise HTTPException(422, "Passwords don't match")
     user_id = auth.consume_token(body.token, "reset_password")
     if not user_id:
         raise HTTPException(400, "This reset link is invalid or has expired.")
@@ -250,13 +287,17 @@ def reset_password(body: ResetIn):
 
 # ---------------------------------------------------------------- Google OAuth
 @router.get("/api/auth/google/start")
-def google_start(request: Request):
+def google_start(request: Request, intent: str = "login"):
     if not (auth.google_configured() and entitlements.flag("google_login")):
         raise HTTPException(404, "Google sign-in is not configured")
+    if intent == "reauth" and not current_user():
+        return RedirectResponse("/login")
     import secrets
     state = secrets.token_urlsafe(24)
     resp = RedirectResponse(auth.google_auth_url(state, auth.google_redirect_uri(_base_url(request))))
-    resp.set_cookie("jp_oauth_state", state, max_age=600, httponly=True, secure=settings.cookie_secure, samesite="lax", path="/api/auth/google")
+    mode = "reauth" if intent == "reauth" else "login"
+    resp.set_cookie("jp_oauth_state", f"{state}.{mode}", max_age=600, httponly=True,
+                    secure=settings.cookie_secure, samesite="lax", path="/api/auth/google")
     return resp
 
 
@@ -265,16 +306,31 @@ def google_callback(request: Request, code: str = "", state: str = ""):
     if not auth.google_configured():
         raise HTTPException(404, "Google sign-in is not configured")
     import hmac as _hmac
-    expected = request.cookies.get("jp_oauth_state") or ""
-    if not code or not state or not _hmac.compare_digest(state, expected):
+    ip = _ip(request)
+    if auth.too_many_attempts(ip, None, limit_ip=30, window_min=15):
+        return RedirectResponse("/login?error=rate_limited")
+    expected, _, intent = (request.cookies.get("jp_oauth_state") or "").partition(".")
+    if not code or not state or not expected or not _hmac.compare_digest(state, expected):
+        auth.record_attempt(ip, None, False)
         return RedirectResponse("/login?error=oauth_state")
     try:
         ident = auth.google_exchange(code, auth.google_redirect_uri(_base_url(request)))
     except Exception:
+        auth.record_attempt(ip, None, False)
         return RedirectResponse("/login?error=oauth_failed")
     if not ident["email_verified"]:
         return RedirectResponse("/login?error=email_unverified")
+    if intent == "reauth":
+        me, sess = current_user(), getattr(request.state, "session", None)
+        if not me or not sess or me.get("google_sub") != ident["sub"]:
+            return RedirectResponse("/app/account?reauth=failed")
+        auth.mark_reauth(sess["id"])
+        resp = RedirectResponse("/app/account?reauth=ok")
+        resp.delete_cookie("jp_oauth_state", path="/api/auth/google")
+        return resp
+    # Link only by Google's stable subject id, or by an email Google reports as verified (checked above).
     user = db.query_one("SELECT * FROM users WHERE google_sub = ?", (ident["sub"],)) or auth.get_user_by_email(ident["email"])
+    is_new = not user
     if user:
         if user["status"] != "active":
             return RedirectResponse("/login?error=suspended")
@@ -287,8 +343,8 @@ def google_callback(request: Request, code: str = "", state: str = ""):
         from ..context import as_user
         with as_user(user):
             tracking.event("registration", feature="auth", meta={"method": "google"})
-    token = auth.create_session(user["id"], request.headers.get("user-agent"), _ip(request))
-    resp = RedirectResponse("/app")
+    token = auth.create_session(user["id"], request.headers.get("user-agent"), ip)
+    resp = RedirectResponse("/app/setup" if is_new or not user.get("profile_completed_at") else "/app")
     _set_cookie(resp, token)
     resp.delete_cookie("jp_oauth_state", path="/api/auth/google")
     return resp
@@ -415,6 +471,8 @@ def change_password(body: PasswordChange, request: Request):
     u = auth.get_user(uid())
     if u["password_hash"] and not auth.verify_password(body.current_password or "", u["password_hash"]):
         raise HTTPException(401, "Your current password is incorrect")
+    if not u["password_hash"] and not auth.recently_reauthed(request.state.session):
+        return _err(403, "Confirm it's you with Google first, then set your password.", "reauth_required")
     probs = auth.password_problems(body.new_password, u["email"])
     if probs:
         raise HTTPException(422, "; ".join(probs))
@@ -447,18 +505,44 @@ def delete_user_data(user_id: int, keep_account_row: bool = False) -> None:
     _force_rmtree(data_path("users", str(user_id)))
 
 
+@router.get("/api/account/sessions")
+def my_sessions(request: Request):
+    sess = request.state.session
+    return {"sessions": auth.list_user_sessions(uid(), sess["id"]), "current": auth.session_ref(sess["id"])}
+
+
+@router.delete("/api/account/sessions/{ref}")
+def revoke_my_session(ref: str, request: Request):
+    if ref == auth.session_ref(request.state.session["id"]):
+        raise HTTPException(409, "Use Sign out to end the session you're using now.")
+    if not auth.revoke_session_ref(uid(), ref):
+        raise HTTPException(404, "Session not found")
+    tracking.event("session_revoked", feature="auth")
+    return {"ok": True}
+
+
+@router.post("/api/account/sessions/revoke-others")
+def revoke_other_sessions(request: Request):
+    n = auth.revoke_user_sessions(uid(), except_sid=request.state.session["id"])
+    tracking.event("session_revoked", feature="auth", meta={"count": n})
+    return {"ok": True, "revoked": n}
+
+
 class DeleteAccountIn(BaseModel):
     confirm: str
     password: str | None = Field(default=None, max_length=200)
 
 
 @router.post("/api/account/delete")
-def delete_account(body: DeleteAccountIn, response: Response):
+def delete_account(body: DeleteAccountIn, request: Request, response: Response):
     u = auth.get_user(uid())
     if body.confirm != "DELETE MY ACCOUNT":
         raise HTTPException(422, "Type DELETE MY ACCOUNT exactly to confirm")
-    if u["password_hash"] and not auth.verify_password(body.password or "", u["password_hash"]):
-        raise HTTPException(401, "Password is incorrect")
+    if u["password_hash"]:
+        if not auth.verify_password(body.password or "", u["password_hash"]):
+            raise HTTPException(401, "Password is incorrect")
+    elif not auth.recently_reauthed(request.state.session):
+        return _err(403, "Confirm it's you with Google first, then delete your account.", "reauth_required")
     if u["role"] == "owner":
         raise HTTPException(409, "The owner account can't be deleted from here. Transfer ownership first.")
     tracking.event("account_deleted", feature="privacy", user_id=None)

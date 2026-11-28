@@ -69,7 +69,8 @@ export async function render(ctx) {
         section("Upload your master resume", h("div", { class: "stack" },
           uploader({ endpoint: "/api/profile/upload", onDone: () => { toast("Resume extracted — please review every item", "success"); load(); } }),
           h("p", { class: "small text-2" }, "Your original file is stored unchanged (immutable) and fingerprinted. Nothing is sent to any external service."),
-          h("button", { class: "btn btn-ghost", onclick: async (e) => withBusy(e.currentTarget, async () => { await post("/api/profile/blank"); load(); }) }, icon("edit", 16), "Enter details manually instead"))),
+          h("button", { class: "btn btn-ghost", onclick: async (e) => withBusy(e.currentTarget, async () => { await post("/api/profile/blank"); load(); }) }, icon("edit", 16), "Enter details manually instead"),
+          h("p", { class: "xs muted" }, "In a hurry? ", h("a", { href: "/app" }, "Skip for now"), ". Matching, tailoring and your free trial start once your profile is confirmed."))),
         section("How it works", h("ol", { class: "evidence-list" },
           h("li", null, "JobPilot extracts skills, experience, education, projects, certifications and links."),
           h("li", null, "You correct anything wrong. Unclear items are flagged as uncertain — nothing is guessed."),
@@ -282,13 +283,31 @@ export async function render(ctx) {
                 }
                 const ok = await confirmDialog({ title: "Confirm verified profile?", message: "These confirmed facts become your verified master profile (a new version). Unconfirmed items stay unverified and won't be used. Jobs will be re-evaluated.", confirmLabel: "Confirm profile" });
                 if (!ok) return;
+                const firstTime = !ctx.session?.user?.profile_completed_at;
                 const r = await post(`/api/profile/versions/${draft.id}/confirm`);
                 if (r.task) ctx.trackTask(r.task.id, "Re-evaluating jobs");
                 toast(`Profile v${r.version.version} verified`, "success"); dirty = false; load(); ctx.refreshCounts();
+                if (firstTime) { if (ctx.session?.user) ctx.session.user.profile_completed_at = new Date().toISOString(); await ctx.refreshSession?.(); showTrialStarted(); }
               } catch (er) { toast(er.message, "error"); }
             }) }, icon("shield", 16), "Confirm profile")))),
       body);
     renderSections();
+  }
+
+  async function showTrialStarted() {
+    let s;
+    try { s = await get("/api/subscription"); } catch { return; }
+    const t = s.trial;
+    const body = t && t.status === "active"
+      ? h("div", { class: "stack" },
+        h("p", null, `Your profile is verified and your ${t.plan_name} trial is active.`),
+        h("dl", { class: "kv" }, h("dt", null, "Plan"), h("dd", null, s.current.plan.name), h("dt", null, "Started"), h("dd", null, fmt.date(t.started_at)),
+          h("dt", null, "Ends"), h("dd", null, fmt.date(t.ends_at)), h("dt", null, "Days left"), h("dd", null, String(t.days_remaining))),
+        h("p", { class: "small text-2" }, s.after_trial))
+      : h("p", null, "Your profile is verified. You're on the ", h("strong", null, s.current.plan.name), " plan.");
+    const m = modal({ title: t && t.status === "active" ? "Your free trial has started" : "Profile verified", body,
+      footer: [h("a", { class: "btn", href: "/app/subscription" }, "See plan limits"), h("a", { class: "btn btn-primary", href: "/app" }, "Go to dashboard")] });
+    void m;
   }
 
   await load();

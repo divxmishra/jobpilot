@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from datetime import datetime, timezone
 
@@ -24,7 +25,9 @@ from .. import audit, db
 from ..context import uid_or_none
 from ..config import settings
 
-DEFAULT_AI_SETTINGS = {"enabled": False, "consent_profile_data": False, "daily_cap_inr": 10.0, "monthly_cap_inr": 300.0,
+# AI is on by default once the server has a provider key (job-description text only; resume data needs
+# separate consent). Users can switch it off in Settings; plan limits and budgets still apply.
+DEFAULT_AI_SETTINGS = {"enabled": True, "consent_profile_data": False, "daily_cap_inr": 10.0, "monthly_cap_inr": 300.0,
                        "daily_call_limit": 150, "paused": False, "pause_reason": None, "max_retries": 2}
 DEFAULT_MODELS = {"gemini": "gemini-flash-lite-latest", "groq": "llama-3.1-8b-instant", "openai_compatible": ""}
 
@@ -84,14 +87,22 @@ def usage_summary() -> dict:
             "paused": s["paused"], "pause_reason": s["pause_reason"]}
 
 
+def model_for(provider: str) -> str:
+    per = os.getenv(f"{provider.upper()}_MODEL", "")
+    single = settings.ai_model if len(settings.ai_providers) == 1 else ""
+    return per or single or DEFAULT_MODELS.get(provider, "")
+
+
 def status() -> dict:
     s = get_ai_settings()
     provider = settings.ai_provider
+    ready = settings.ai_ready_providers()
     from .entitlements import flag
     if not flag("ai"):
         s = dict(s, enabled=False)
     return {"provider": provider, "key_configured": settings.ai_key_present(),
-            "model": settings.ai_model or DEFAULT_MODELS.get(provider, ""), "enabled": s["enabled"],
+            "model": " → ".join(model_for(p) for p in ready) or model_for(provider), "providers_ready": ready,
+            "enabled": s["enabled"],
             "active": bool(s["enabled"] and settings.ai_key_present() and not s["paused"]),
             "consent_profile_data": s["consent_profile_data"], "paused": s["paused"], "pause_reason": s["pause_reason"]}
 
@@ -128,17 +139,16 @@ def _budget_ok() -> bool:
     return True
 
 
-def _record(purpose: str, model: str, tin: int, tout: int, cached: bool, ok: bool = True) -> None:
+def _record(purpose: str, model: str, tin: int, tout: int, cached: bool, ok: bool = True, provider: str | None = None) -> None:
     cost = (tin * settings.ai_price_in_per_m + tout * settings.ai_price_out_per_m) / 1e6
     db.execute("INSERT INTO ai_usage(at, provider, model, purpose, input_tokens, output_tokens, cost_inr, cached, ok, user_id) VALUES (?,?,?,?,?,?,?,?,?,?)",
-               (db.now_iso(), settings.ai_provider, model, purpose, tin, tout, 0 if cached else cost, 1 if cached else 0, 1 if ok else 0, uid_or_none()))
+               (db.now_iso(), provider or settings.ai_provider, model, purpose, tin, tout, 0 if cached else cost, 1 if cached else 0, 1 if ok else 0, uid_or_none()))
     if not cached:
         audit.log("cost", "ai_call", f"AI call for {purpose}: {tin}+{tout} tokens, est. ₹{cost:.4f}", details={"model": model, "ok": ok})
 
 
-def _call(system: str, user: str) -> tuple[str, int, int]:
-    provider = settings.ai_provider
-    model = settings.ai_model or DEFAULT_MODELS.get(provider, "")
+def _call(system: str, user: str, provider: str) -> tuple[str, int, int]:
+    model = model_for(provider)
     with httpx.Client(timeout=40) as c:
         if provider == "gemini":
             r = c.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -171,7 +181,7 @@ def complete_json(purpose: str, system: str, user: str) -> dict | None:
     if not st["active"]:
         return None
     model = st["model"]
-    key = hashlib.sha256(f"{model}|{system}|{user}".encode()).hexdigest()
+    key = hashlib.sha256(f"{system}|{user}".encode()).hexdigest()  # same input -> cached regardless of which provider answered
     cached = db.query_one("SELECT response FROM ai_cache WHERE key = ?", (key,))
     if cached:
         _record(purpose, model, 0, 0, cached=True)
@@ -185,19 +195,21 @@ def complete_json(purpose: str, system: str, user: str) -> dict | None:
         return None  # plan's AI allowance used up: deterministic processing continues
     retries = get_ai_settings()["max_retries"]
     last = None
-    for _ in range(retries + 1):
-        try:
-            text, tin, tout = _call(system, user)
-            _record(purpose, model, tin, tout, cached=False)
-            m = re.search(r"\{.*\}", text, re.S)
-            data = json.loads(m.group(0) if m else text)
-            db.execute("INSERT OR REPLACE INTO ai_cache(key, response, created_at) VALUES (?,?,?)", (key, json.dumps(data), db.now_iso()))
-            return data
-        except (httpx.HTTPError, RuntimeError, ValueError, KeyError, IndexError) as e:
-            last = e
-            if isinstance(e, RuntimeError) and "429" in str(e):
-                break
-    _record(purpose, model, 0, 0, cached=False, ok=False)
+    for provider in settings.ai_ready_providers():  # fallback order from AI_PROVIDER, e.g. gemini then groq
+        pmodel = model_for(provider)
+        for _ in range(retries + 1):
+            try:
+                text, tin, tout = _call(system, user, provider)
+                _record(purpose, pmodel, tin, tout, cached=False, provider=provider)
+                m = re.search(r"\{.*\}", text, re.S)
+                data = json.loads(m.group(0) if m else text)
+                db.execute("INSERT OR REPLACE INTO ai_cache(key, response, created_at) VALUES (?,?,?)", (key, json.dumps(data), db.now_iso()))
+                return data
+            except (httpx.HTTPError, RuntimeError, ValueError, KeyError, IndexError) as e:
+                last = e
+                if isinstance(e, RuntimeError) and "429" in str(e):
+                    break  # rate limited: move straight to the next provider
+        _record(purpose, pmodel, 0, 0, cached=False, ok=False, provider=provider)
     audit.log("failure", "ai_error", f"AI call for {purpose} failed ({type(last).__name__}: {str(last)[:120]}); used deterministic result",
               level="warning")
     return None
@@ -239,13 +251,21 @@ def refine_requirements(job: dict, req: dict) -> dict:
 
 
 def test_connection() -> dict:
-    if not settings.ai_key_present():
-        return {"ok": False, "message": f"No API key configured for provider '{settings.ai_provider}'. Add it to your local .env file."}
+    ready = settings.ai_ready_providers()
+    if not ready:
+        return {"ok": False, "message": f"No API key configured for AI_PROVIDER '{settings.ai_provider}'. "
+                                        "Set the key in your hosting provider's environment settings (or local .env)."}
     if not _budget_ok():
         return {"ok": False, "message": "AI is paused by budget/call limits."}
-    try:
-        text, tin, tout = _call("Reply with JSON {\"ok\": true}.", "ping")
-        _record("connection_test", settings.ai_model or DEFAULT_MODELS.get(settings.ai_provider, ""), tin, tout, cached=False)
-        return {"ok": True, "message": "Provider responded successfully."}
-    except Exception as e:  # never echo secrets
-        return {"ok": False, "message": f"Provider call failed: {type(e).__name__}"}
+    results = {}
+    for provider in ready:
+        try:
+            _text, tin, tout = _call("Reply with JSON {\"ok\": true}.", "ping", provider)
+            _record("connection_test", model_for(provider), tin, tout, cached=False, provider=provider)
+            results[provider] = "ok"
+        except Exception as e:  # never echo secrets
+            code = getattr(getattr(e, "response", None), "status_code", None)
+            results[provider] = f"failed ({type(e).__name__}{f' {code}' if code else ''})"
+    ok = any(v == "ok" for v in results.values())
+    return {"ok": ok, "providers": results,
+            "message": "; ".join(f"{p} ({model_for(p)}): {v}" for p, v in results.items())}

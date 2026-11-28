@@ -458,8 +458,8 @@ async function settings(ctx) {
   const s = r.system;
   const W = writeOK(ctx);
   const maint = h("input", { type: "checkbox", checked: s.maintenance_mode }); const maintMsg = h("input", { type: "text", value: s.maintenance_message });
-  const reg = h("select", null, [["auto", `Automatic (currently ${r.registration_effective ? "open" : "closed"})`], ["open", "Open"], ["closed", "Closed"]].map(([v, l]) =>
-    h("option", { value: v, selected: (s.registration_open === null ? "auto" : s.registration_open ? "open" : "closed") === v }, l)));
+  const reg = h("select", null, [["open", "Open: anyone can sign up"], ["closed", "Closed: no new sign-ups"]].map(([v, l]) =>
+    h("option", { value: v, selected: (r.registration_effective ? "open" : "closed") === v }, l)));
   const flags = Object.entries(s.feature_flags).map(([k, v]) => [k, h("input", { type: "checkbox", checked: v })]);
   const level = h("select", null, [["standard", "Standard"], ["minimal", "Minimal (event names only)"], ["off", "Off (critical events only)"]].map(([v, l]) => h("option", { value: v, selected: s.analytics_level === v }, l)));
   const rate = h("input", { type: "number", min: 10, max: 10000, value: s.api_rate_limit_per_minute });
@@ -470,7 +470,7 @@ async function settings(ctx) {
   const save = h("button", { class: "btn btn-primary" }, "Save settings");
   save.addEventListener("click", async () => {
     if (maint.checked !== s.maintenance_mode && maint.checked && !(await confirmDialog({ title: "Enable maintenance mode?", message: "Non-staff users will be blocked from the app until you turn it off.", confirmLabel: "Enable", danger: true }))) return;
-    act(save, () => put("/api/admin/settings", { maintenance_mode: maint.checked, maintenance_message: maintMsg.value, registration_open: reg.value === "auto" ? null : reg.value === "open",
+    act(save, () => put("/api/admin/settings", { maintenance_mode: maint.checked, maintenance_message: maintMsg.value, registration_open: reg.value === "open",
       feature_flags: Object.fromEntries(flags.map(([k, el]) => [k, el.checked])), analytics_level: level.value, api_rate_limit_per_minute: Number(rate.value),
       global_ai_monthly_budget_inr: Number(aiBudget.value), support_email: supportEmail.value.trim(),
       backup: { interval_hours: Number(bInt.value), debounce_minutes: Number(bDeb.value), retention: Number(bRet.value) } }), "Settings saved");
@@ -480,7 +480,7 @@ async function settings(ctx) {
   mount(ctx.root, head("Settings", "System control panel. Secret values are never displayed — only whether they're configured."),
     h("div", { class: "split" },
       card("Access & maintenance", h("div", { class: "stack" }, h("label", { class: "check" }, maint, "Maintenance mode"), field("Maintenance message", maintMsg),
-        field("Registrations", reg, "Automatic keeps registrations closed in production until storage is persistent"), field("Support email (public)", supportEmail))),
+        field("Registrations", reg, "Open lets anyone sign up. Closed blocks new sign-ups only; existing users can still sign in."), field("Support email (public)", supportEmail))),
       card("Feature flags", h("div", { class: "stack" }, flags.map(([k, el]) => h("label", { class: "check" }, el, fmt.cap(k))))),
       card("Analytics, rate limits & AI", h("div", { class: "stack" }, field("Analytics tracking level", level), field("API rate limit (requests / minute / user)", rate), field("Global AI budget (₹ / month)", aiBudget))),
       card("Secrets & integrations", h("div", { class: "stack small" }, Object.entries(r.secrets).map(([k, v]) => h("div", { class: "row-between" }, h("code", null, k), v ? badge("pass", "Configured") : badge("unknown", "Not set"))),

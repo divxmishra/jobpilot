@@ -20,7 +20,7 @@ EVENTS = {
     "feature_used", "job_search", "job_discovered", "job_viewed", "job_shortlisted", "resume_uploaded", "resume_analyzed",
     "resume_tailored", "resume_downloaded", "application_prepared", "application_status_updated", "interview_reported",
     "offer_reported", "error", "operation_failed", "limit_reached", "account_deleted", "password_reset", "roadmap_viewed",
-    "skill_progress_updated", "support_ticket", "data_exported",
+    "skill_progress_updated", "support_ticket", "data_exported", "session_revoked",
 }
 
 

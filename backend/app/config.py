@@ -63,7 +63,9 @@ class Settings:
             "JobPilot/1.0 (personal job-search assistant; respects robots and rate limits)",
         )
         # AI providers (all optional). Keys are never exposed to the frontend.
-        self.ai_provider = os.getenv("AI_PROVIDER", "none").lower()  # none | gemini | groq | openai_compatible
+        # AI_PROVIDER: none | gemini | groq | openai_compatible, or an ordered fallback list such as "gemini,groq"
+        self.ai_providers = [p.strip() for p in os.getenv("AI_PROVIDER", "none").lower().split(",") if p.strip() and p.strip() != "none"]
+        self.ai_provider = ",".join(self.ai_providers) or "none"
         self.gemini_api_key = os.getenv("GEMINI_API_KEY", "")
         self.groq_api_key = os.getenv("GROQ_API_KEY", "")
         self.openai_compat_key = os.getenv("AI_API_KEY", "")
@@ -85,12 +87,19 @@ class Settings:
     def db_path(self) -> Path:
         return self.data_dir / "jobpilot.db"
 
-    def ai_key_present(self) -> bool:
+    def provider_key_present(self, provider: str) -> bool:
         return {
             "gemini": bool(self.gemini_api_key),
             "groq": bool(self.groq_api_key),
             "openai_compatible": bool(self.openai_compat_key and self.openai_compat_base),
-        }.get(self.ai_provider, False)
+        }.get(provider, False)
+
+    def ai_ready_providers(self) -> list[str]:
+        """Providers listed in AI_PROVIDER that have a key, in fallback order."""
+        return [p for p in self.ai_providers if self.provider_key_present(p)]
+
+    def ai_key_present(self) -> bool:
+        return bool(self.ai_ready_providers())
 
 
 settings = Settings()

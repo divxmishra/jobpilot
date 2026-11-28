@@ -59,8 +59,8 @@ async def lifespan(app: FastAPI):
     if recovery.get("restored") or recovery.get("errors"):
         audit.log("system", "startup_recovery", f"Startup recovery: {recovery.get('reason')}",
                   level="warning" if recovery.get("errors") else "info", details=recovery)
-    if settings.is_production and not settings.persistent_storage:
-        log.warning("Storage is not persistent; registrations stay closed unless an admin opens them explicitly.")
+    if settings.is_production and not settings.persistent_storage and not backups.s3_configured():
+        log.warning("Storage is not persistent and remote backups are not configured: data is lost on restart/redeploy.")
     if settings.env != "test":
         if settings.scheduler_enabled:
             discovery.start_scheduler()
@@ -69,6 +69,8 @@ async def lifespan(app: FastAPI):
     yield
     discovery.stop_scheduler()
     backups.stop()
+    if settings.env != "test":
+        backups.final_backup_on_shutdown()
     _maint_stop.set()
 
 

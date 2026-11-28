@@ -1,28 +1,67 @@
-import { h, icon } from "../../ui/dom.js";
+import { h, icon, mount } from "../../ui/dom.js";
+import { post } from "../../api.js";
+import { callout, modal, withBusy } from "../../ui/components.js";
 import { themeButton } from "../../main.js";
+
+export function brand() {
+  return h("a", { class: "brand site-brand", href: "/", "aria-label": "JobPilot home" },
+    h("span", { class: "brand-mark" }, icon("check", 16)), h("span", null, "JobPilot"));
+}
+
+const SECTIONS = [["/#product", "Product"], ["/#how", "How It Works"], ["/#pricing", "Pricing"]];
 
 export function siteNav(session) {
   const authed = session?.authenticated;
-  return h("header", { class: "site-nav" }, h("div", { class: "inner" },
-    h("a", { class: "brand", href: "/", style: { border: 0, padding: 0, height: "auto" }, "aria-label": "JobPilot home" },
-      h("span", { class: "brand-mark" }, icon("check", 16)), h("span", null, "JobPilot")),
-    h("nav", { class: "links", "aria-label": "Site" },
-      h("a", { href: "/#features" }, "Features"), h("a", { href: "/#how" }, "How it works"), h("a", { href: "/#pricing" }, "Pricing"),
-      h("a", { href: "/#faq" }, "FAQ"), h("a", { href: "/demo" }, "Demo")),
+  const menu = h("div", { class: "nav-menu", id: "site-menu" },
+    h("nav", { class: "links", "aria-label": "Site" }, SECTIONS.map(([href, label]) => h("a", { href, onclick: () => setOpen(false) }, label))),
+    h("div", { class: "nav-auth" }, authed ? null : h("a", { class: "nav-login", href: "/login", onclick: () => setOpen(false) }, "Login")));
+  const toggle = h("button", { class: "btn btn-ghost btn-icon nav-toggle", "aria-label": "Open menu", "aria-expanded": "false", "aria-controls": "site-menu",
+    onclick: () => setOpen(toggle.getAttribute("aria-expanded") !== "true") }, icon("menu", 20));
+  const header = h("header", { class: "site-nav" }, h("div", { class: "inner" },
+    brand(), menu,
     h("div", { class: "cta" }, themeButton(),
-      authed ? h("a", { class: "btn btn-primary", href: "/app" }, "Open app")
-        : [h("a", { class: "btn btn-ghost", href: "/login" }, "Sign in"), h("a", { class: "btn btn-primary", href: "/register" }, "Start free")])));
+      authed ? h("a", { class: "btn btn-primary", href: "/app" }, "Open app") : h("a", { class: "btn btn-accent", href: "/register" }, "Get Started"),
+      toggle)));
+  function setOpen(open) {
+    header.classList.toggle("open", open);
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.setAttribute("aria-label", open ? "Close menu" : "Open menu");
+    mount(toggle, icon(open ? "x" : "menu", 20));
+  }
+  header.addEventListener("keydown", (e) => { if (e.key === "Escape" && header.classList.contains("open")) { setOpen(false); toggle.focus(); } });
+  return header;
 }
 
-export function siteFooter() {
+export function openContact(cfg = {}) {
+  const email = h("input", { type: "email", id: "c-email", required: true, autocomplete: "email" });
+  const subject = h("input", { type: "text", id: "c-subject", required: true });
+  const msg = h("textarea", { id: "c-msg", required: true, rows: 4 });
+  const out = h("div", { role: "status" });
+  const btn = h("button", { class: "btn btn-primary" }, "Send message");
+  const m = modal({ title: "Contact JobPilot", body: h("div", { class: "stack" },
+    h("label", { class: "field", for: "c-email" }, "Your email", email), h("label", { class: "field", for: "c-subject" }, "Subject", subject),
+    h("label", { class: "field", for: "c-msg" }, "Message", msg), out,
+    cfg.support_email ? h("p", { class: "xs muted" }, "Or email ", h("a", { href: `mailto:${cfg.support_email}` }, cfg.support_email)) : null),
+  footer: [h("button", { class: "btn", onclick: () => m.close() }, "Cancel"), btn] });
+  btn.addEventListener("click", () => withBusy(btn, async () => {
+    try { const r = await post("/api/public/contact", { email: email.value.trim(), subject: subject.value.trim(), message: msg.value.trim() }); mount(out, callout("success", r.message)); btn.disabled = true; }
+    catch (er) { mount(out, callout("danger", er.message)); }
+  }));
+  email.focus();
+}
+
+export function siteFooter(cfg = {}) {
   return h("footer", { class: "site-footer" }, h("div", { class: "inner" },
-    h("span", null, `© ${new Date().getFullYear()} JobPilot`),
-    h("a", { href: "/privacy" }, "Privacy & analytics"), h("a", { href: "/terms" }, "Terms"), h("a", { href: "/demo" }, "Demo"),
-    h("a", { href: "/#contact" }, "Contact"), h("span", { class: "right xs" }, "JobPilot never submits applications or sends messages for you.")));
+    h("div", { class: "foot-brand" }, brand(), h("p", { class: "xs" }, "JobPilot never submits applications or sends messages for you.")),
+    h("nav", { class: "foot-links", "aria-label": "Footer" },
+      ...SECTIONS.map(([href, label]) => h("a", { href }, label)), h("a", { href: "/demo" }, "Demo"),
+      h("a", { href: "/privacy" }, "Privacy"), h("a", { href: "/terms" }, "Terms"),
+      h("button", { class: "linklike", onclick: () => openContact(cfg) }, "Contact")),
+    h("span", { class: "foot-copy xs mono" }, `© ${new Date().getFullYear()} JobPilot`)));
 }
 
 export function page(session, ...children) {
-  return h("div", { class: "site" }, siteNav(session), ...children, siteFooter());
+  return h("div", { class: "site" }, siteNav(session), ...children, siteFooter(session?.config));
 }
 
 export function formatPrice(p) {

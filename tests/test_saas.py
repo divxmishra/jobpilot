@@ -27,7 +27,7 @@ def test_register_login_logout_and_password_rules(client_factory):
     assert c.post("/api/auth/register", json={"email": "a@example.com", "password": "long-enough-1", "accept_terms": False}).status_code == 422
     register(c, "a@example.com")
     assert c.get("/api/dashboard").status_code == 200
-    assert c.post("/api/auth/register", json={"email": "A@EXAMPLE.com", "password": "long-enough-1", "accept_terms": True}).status_code == 422
+    assert c.post("/api/auth/register", json={"email": "A@EXAMPLE.com", "password": "long-enough-1", "name": "A", "accept_terms": True}).status_code == 409
     assert c.post("/api/auth/logout").status_code == 200
     assert c.get("/api/dashboard").status_code == 401
     assert c.post("/api/auth/login", json={"email": "a@example.com", "password": "wrong-pass-123"}).status_code == 401

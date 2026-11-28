@@ -66,7 +66,7 @@ DEFAULT_PLANS = [
 DEFAULT_SYSTEM = {
     "maintenance_mode": False,
     "maintenance_message": "JobPilot is undergoing maintenance. Please check back shortly.",
-    "registration_open": None,          # None = automatic (closed in production until storage is persistent)
+    "registration_open": True,          # public sign-up by default; admins can close it (existing users can always sign in)
     "trial_days": 30,
     "trial_plan_code": "pro",
     "trial_reminder_days": 3,
@@ -146,9 +146,9 @@ def flag(name: str) -> bool:
 def registration_open() -> bool:
     from ..config import settings
     v = system()["registration_open"]
-    if v is None:
-        return (not settings.is_production) or settings.persistent_storage
-    return bool(v)
+    # None was the old "automatic" mode (closed on ephemeral production storage), which silently blocked
+    # sign-ups on Render. Registration is now open unless an admin explicitly closes it.
+    return True if v is None else bool(v)
 
 
 # ------------------------------------------------------------------ plans

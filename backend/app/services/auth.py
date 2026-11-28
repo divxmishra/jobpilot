@@ -164,12 +164,19 @@ def record_attempt(ip: str | None, email: str | None, success: bool) -> None:
 
 
 # ------------------------------------------------------------------ sessions
-def create_session(user_id: int, user_agent: str | None, ip: str | None) -> str:
+SESSION_SHORT_IDLE_HOURS = 12   # "Keep me signed in" unchecked
+
+
+def _idle(remember: bool) -> timedelta:
+    return timedelta(days=SESSION_IDLE_DAYS) if remember else timedelta(hours=SESSION_SHORT_IDLE_HOURS)
+
+
+def create_session(user_id: int, user_agent: str | None, ip: str | None, remember: bool = True) -> str:
     token = secrets.token_urlsafe(32)
     now = _now()
-    db.execute("INSERT INTO sessions(id, user_id, created_at, last_seen_at, expires_at, user_agent, ip_hash) VALUES (?,?,?,?,?,?,?)",
-               (_h("session:" + token), user_id, iso(now), iso(now), iso(now + timedelta(days=SESSION_IDLE_DAYS)),
-                (user_agent or "")[:200], ip_hash(ip)))
+    db.execute("INSERT INTO sessions(id, user_id, created_at, last_seen_at, expires_at, user_agent, ip_hash, remember) VALUES (?,?,?,?,?,?,?,?)",
+               (_h("session:" + token), user_id, iso(now), iso(now), iso(now + _idle(remember)),
+                (user_agent or "")[:200], ip_hash(ip), 1 if remember else 0))
     db.execute("UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?", (iso(now), iso(now), user_id))
     return token
 
@@ -191,8 +198,46 @@ def session_from_token(token: str | None) -> tuple[dict, dict] | None:
         return None
     if (now - parse(s["last_seen_at"])).total_seconds() > 300:
         db.execute("UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?",
-                   (iso(now), iso(now + timedelta(days=SESSION_IDLE_DAYS)), sid))
+                   (iso(now), iso(now + _idle(bool(s.get("remember", 1)))), sid))
     return s, u
+
+
+def session_ref(sid: str) -> str:
+    """Non-secret short reference for a session (a prefix of the stored hash, never the cookie token)."""
+    return sid[:16]
+
+
+def list_user_sessions(user_id: int, current_sid: str | None) -> list[dict]:
+    now = iso(_now())
+    rows = db.query("SELECT id, created_at, last_seen_at, expires_at, user_agent, remember FROM sessions "
+                    "WHERE user_id = ? AND revoked = 0 AND expires_at > ? ORDER BY last_seen_at DESC", (user_id, now))
+    return [{"ref": session_ref(r["id"]), "created_at": r["created_at"], "last_seen_at": r["last_seen_at"], "expires_at": r["expires_at"],
+             "device": describe_agent(r["user_agent"]), "remembered": bool(r["remember"]), "current": r["id"] == current_sid} for r in rows]
+
+
+def revoke_session_ref(user_id: int, ref: str) -> bool:
+    if not re.fullmatch(r"[0-9a-f]{16}", ref or ""):
+        return False
+    with db.tx() as conn:
+        return conn.execute("UPDATE sessions SET revoked = 1 WHERE user_id = ? AND substr(id, 1, 16) = ? AND revoked = 0",
+                            (user_id, ref)).rowcount > 0
+
+
+def describe_agent(ua: str | None) -> str:
+    ua = ua or ""
+    browser = next((n for k, n in (("Edg/", "Edge"), ("OPR/", "Opera"), ("SamsungBrowser", "Samsung Internet"), ("Firefox/", "Firefox"),
+                                   ("Chrome/", "Chrome"), ("Safari/", "Safari")) if k in ua), "Unknown browser")
+    osn = next((n for k, n in (("Android", "Android"), ("iPhone", "iPhone"), ("iPad", "iPad"), ("Windows", "Windows"),
+                               ("Mac OS X", "macOS"), ("Linux", "Linux")) if k in ua), "unknown device")
+    return f"{browser} on {osn}"
+
+
+def mark_reauth(session_id: str) -> None:
+    db.execute("UPDATE sessions SET reauth_at = ? WHERE id = ?", (iso(_now()), session_id))
+
+
+def recently_reauthed(session: dict | None, minutes: int = 10) -> bool:
+    return bool(session and session.get("reauth_at") and parse(session["reauth_at"]) > _now() - timedelta(minutes=minutes))
 
 
 def revoke_session(token: str | None) -> None:
@@ -202,7 +247,7 @@ def revoke_session(token: str | None) -> None:
 
 def revoke_user_sessions(user_id: int, except_sid: str | None = None) -> int:
     with db.tx() as conn:
-        return conn.execute("UPDATE sessions SET revoked = 1 WHERE user_id = ? AND id != ?", (user_id, except_sid or "")).rowcount
+        return conn.execute("UPDATE sessions SET revoked = 1 WHERE user_id = ? AND id != ? AND revoked = 0", (user_id, except_sid or "")).rowcount
 
 
 def is_elevated(session: dict | None) -> bool:
@@ -215,18 +260,29 @@ def elevate(session_id: str) -> None:
 
 # ------------------------------------------------------------------ one-time tokens
 def issue_token(user_id: int, purpose: str, minutes: int) -> str:
+    """Issue a single-use token; any earlier unused token of the same purpose for this user is invalidated."""
     token = secrets.token_urlsafe(32)
-    db.execute("INSERT INTO auth_tokens(id, user_id, purpose, expires_at, created_at) VALUES (?,?,?,?,?)",
-               (_h(f"{purpose}:{token}"), user_id, purpose, iso(_now() + timedelta(minutes=minutes)), db.now_iso()))
+    now = db.now_iso()
+    with db.tx() as conn:
+        conn.execute("UPDATE auth_tokens SET used_at = ? WHERE user_id = ? AND purpose = ? AND used_at IS NULL", (now, user_id, purpose))
+        conn.execute("INSERT INTO auth_tokens(id, user_id, purpose, expires_at, created_at) VALUES (?,?,?,?,?)",
+                     (_h(f"{purpose}:{token}"), user_id, purpose, iso(_now() + timedelta(minutes=minutes)), now))
     return token
 
 
 def consume_token(token: str, purpose: str) -> int | None:
+    """Atomically mark a valid token used; returns its user id or None (unknown, expired or already used)."""
+    if not token or len(token) > 200:
+        return None
     tid = _h(f"{purpose}:{token}")
     t = db.query_one("SELECT * FROM auth_tokens WHERE id = ? AND purpose = ?", (tid, purpose))
     if not t or t["used_at"] or parse(t["expires_at"]) < _now():
         return None
-    db.execute("UPDATE auth_tokens SET used_at = ? WHERE id = ?", (db.now_iso(), tid))
+    with db.tx() as conn:
+        if conn.execute("UPDATE auth_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL", (db.now_iso(), tid)).rowcount != 1:
+            return None
+        conn.execute("UPDATE auth_tokens SET used_at = ? WHERE user_id = ? AND purpose = ? AND used_at IS NULL",
+                     (db.now_iso(), t["user_id"], purpose))
     return t["user_id"]
 
 

@@ -82,13 +82,38 @@ def main():
         page.set_default_timeout(20000)
         state["page"] = page
 
-        @step("Public landing page: hero, features, pricing, FAQ, contact")
+        @step("Public landing page: nav, hero, product, workflow, pricing, CTAs, contact")
         def s_landing():
             page.goto(BASE + "/")
-            expect(page.get_by_role("heading", level=1)).to_contain_text("genuinely qualify for")
+            expect(page.get_by_role("heading", level=1)).to_contain_text("actually")
+            nav = page.get_by_role("navigation", name="Site")
+            for label in ("Product", "How It Works", "Pricing"):
+                expect(nav.get_by_role("link", name=label, exact=True)).to_be_visible()
+            expect(page.locator(".site-nav").get_by_role("link", name="Login", exact=True)).to_be_visible()
+            expect(page.locator(".site-nav").get_by_role("link", name="Get Started")).to_have_attribute("href", "/register")
+            nav.get_by_role("link", name="Pricing", exact=True).click()
+            expect(page.locator("#pricing h2")).to_be_in_viewport()
+            assert page.url.endswith("/#pricing")
+            for sid in ("product", "how", "pricing"):
+                expect(page.locator(f"#{sid}")).to_be_visible()
+            for step_name in ("Discover", "Match", "Tailor", "Review"):
+                expect(page.locator("#how .flow-step h3", has_text=step_name)).to_be_visible()
             expect(page.locator("#pricing .price-card")).to_have_count(3)
             expect(page.get_by_text("To be announced").first).to_be_visible()  # paid prices not set → honest
-            expect(page.get_by_text("Does JobPilot apply to jobs for me?")).to_be_visible()
+            assert page.locator(".sample-tag").count() >= 2  # product previews are labelled sample data
+            body = page.locator("main").inner_text().lower()
+            for banned in ("testimonial", "trusted by", "customers", "success rate", "% of users"):
+                assert banned not in body, f"unsupported claim on landing: {banned}"
+            assert page.locator("main img").count() == 0 or all(page.evaluate("[...document.querySelectorAll('main img')].map(i => i.complete && i.naturalWidth > 0)"))
+            page.get_by_role("button", name="Contact").click()
+            expect(page.get_by_role("dialog").get_by_label("Your email")).to_be_visible()
+            page.keyboard.press("Escape")
+            page.locator(".hero-ctas").first.get_by_role("link", name="Login").click()
+            expect(page.get_by_role("heading", name="Welcome back")).to_be_visible()
+            page.goto(BASE + "/")
+            page.locator(".hero-ctas").first.get_by_role("link", name="Get Started").click()
+            expect(page.get_by_role("heading", name="Create your account")).to_be_visible()
+            page.goto(BASE + "/")
             page.screenshot(path=SHOTS / "01-landing.png", full_page=True)
         s_landing()
 
@@ -156,19 +181,27 @@ def main():
             dlg.get_by_role("button", name="Save").click()
             expect(page.get_by_role("cell", name="Welcome to JobPilot")).to_be_visible()
             page.get_by_role("button", name="Sign out").click()
-            expect(page.get_by_role("heading", level=1)).to_contain_text("genuinely qualify for")
+            expect(page.get_by_role("heading", level=1)).to_contain_text("actually")
             expect(page.get_by_text("Welcome to JobPilot").first).to_be_visible()  # announcement (audience: everyone) not shown on landing banner necessarily
         s_admin_edit()
 
-        @step("Register a user → lands on profile setup")
+        @step("Register a user (validation, then success) → auto sign-in → profile onboarding")
         def s_register():
             page.goto(BASE + "/register")
-            page.locator("#name").fill("Priya")
+            page.get_by_role("button", name="Create account").click()
+            expect(page.get_by_text("Enter your full name.")).to_be_visible()
+            page.locator("#name").fill("Priya Sharma")
             page.locator("#email").fill("priya@example.com")
             page.locator("#pw").fill("priya-pass-12345")
+            page.locator("#pw2").fill("priya-pass-99999")
             page.locator("#terms").check()
             page.get_by_role("button", name="Create account").click()
+            expect(page.get_by_text("Passwords don't match.")).to_be_visible()
+            page.locator("#pw2").fill("priya-pass-12345")
+            page.get_by_role("button", name="Create account").click()
             expect(page.get_by_role("heading", name="Welcome to JobPilot")).to_be_visible()
+            assert page.url.endswith("/app/setup")
+            expect(page.get_by_role("link", name="Skip for now")).to_be_visible()
         s_register()
 
         @step("Upload resume, verify facts, confirm profile → trial starts")
@@ -180,6 +213,10 @@ def main():
             page.get_by_role("button", name="Confirm all clear items").click()
             page.get_by_role("button", name="Confirm profile").click()
             page.get_by_role("dialog").get_by_role("button", name="Confirm profile").click()
+            trial = page.get_by_role("dialog", name="Your free trial has started")
+            expect(trial).to_be_visible(timeout=20000)
+            expect(trial.get_by_text("Days left")).to_be_visible()
+            trial.get_by_role("button", name="Close dialog").click()
             expect(page.get_by_text("Verified version")).to_be_visible(timeout=20000)
             page.reload()
             expect(page.locator("a.badge", has_text="trial")).to_be_visible()
@@ -264,7 +301,34 @@ def main():
             expect(page.get_by_text("Question about plans")).to_be_visible()
             page.goto(BASE + "/app/account")
             expect(page.get_by_role("heading", name="Account & privacy")).to_be_visible()
+            expect(page.get_by_text("This device")).to_be_visible()
         s_new_pages()
+
+        @step("Duplicate email sign-up is refused with sign-in / reset links; second device can be signed out")
+        def s_auth_extra():
+            other = browser.new_context()
+            op = other.new_page()
+            op.goto(BASE + "/register")
+            op.locator("#name").fill("Someone")
+            op.locator("#email").fill("PRIYA@example.com")
+            op.locator("#pw").fill("another-pass-12345")
+            op.locator("#pw2").fill("another-pass-12345")
+            op.locator("#terms").check()
+            op.get_by_role("button", name="Create account").click()
+            expect(op.get_by_text("An account with this email already exists.")).to_be_visible()
+            expect(op.get_by_role("link", name="reset your password")).to_be_visible()
+            op.goto(BASE + "/login")
+            op.locator("#email").fill("priya@example.com")
+            op.locator("#pw").fill("priya-pass-12345")
+            op.get_by_role("button", name="Sign in").click()
+            expect(op).to_have_url(re.compile(r"/app"))
+            page.goto(BASE + "/app/account")
+            page.get_by_role("button", name="Sign out of all other devices").click()
+            expect(page.get_by_text("No other active sessions.")).to_be_visible()
+            op.goto(BASE + "/app/discover")
+            expect(op).to_have_url(re.compile(r"/login\?next="))
+            other.close()
+        s_auth_extra()
 
         @step("Other app pages render")
         def s_pages():

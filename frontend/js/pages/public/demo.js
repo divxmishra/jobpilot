@@ -5,7 +5,7 @@ import { badge, gatesList, jobCard, meter, scoreBreakdown } from "../../ui/compo
 import { barChart } from "../../ui/charts.js";
 import { page } from "./_layout.js";
 
-const SAMPLE_JOBS = [
+export const SAMPLE_JOBS = [
   { id: "demo1", title: "Backend Engineer", company: "Example Fintech (sample)", location: "Bengaluru, India", work_mode: "hybrid", employment_type: "full-time",
     posted_at: null, source: "sample", source_url: null, match_score: 91.6, status: "qualified", status_label: "Qualified", extraction_complete: 1, alt_urls: [] },
   { id: "demo2", title: "Python Developer", company: "Sample Analytics Co.", location: "Remote, India", work_mode: "remote", employment_type: "full-time",
@@ -13,7 +13,7 @@ const SAMPLE_JOBS = [
   { id: "demo3", title: "Platform Engineer", company: "Demo Cloud Ltd.", location: "Pune, India", work_mode: "onsite", employment_type: "full-time",
     posted_at: null, source: "sample", source_url: null, match_score: 78.4, status: "near_match", status_label: "Near Match", extraction_complete: 1, alt_urls: [] },
 ];
-const SAMPLE_MATCH = {
+export const SAMPLE_MATCH = {
   score: 91.6, confidence: "high", rubric_version: "match-v1", uncertainties: [],
   components: [
     { label: "Required skills", weight: 35, points: 35, applicable: true, detail: "7 of 7 matched" },
@@ -26,7 +26,7 @@ const SAMPLE_MATCH = {
     { label: "Preference fit", weight: 5, points: 5, applicable: true, detail: "3 of 3 preferences satisfied" },
   ],
 };
-const SAMPLE_GATES = [
+export const SAMPLE_GATES = [
   { label: "Posting is open", result: "pass", detail: "Listed as open on the employer's job board" },
   { label: "At least 4 years' experience", result: "pass", detail: "Verified experience: 6.2 years", evidence: "4+ years of backend development experience" },
   { label: "Notice period", result: "pass", detail: "Posting asks for notice of at most 30 days; yours is 30 days", evidence: "Notice period up to 30 days" },

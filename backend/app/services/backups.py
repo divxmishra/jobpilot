@@ -439,6 +439,21 @@ def stop() -> None:
     _stop.set()
 
 
+def final_backup_on_shutdown() -> dict | None:
+    """On a graceful stop (redeploy/restart), back up changes made since the last successful backup so
+    ephemeral hosts don't lose the debounce window. Only runs when remote (S3/R2) backups are configured."""
+    if not s3_configured() or not _last_change:
+        return None
+    try:
+        last = db.query_one("SELECT started_at FROM backups WHERE status = 'succeeded' ORDER BY id DESC LIMIT 1")
+        last_ts = datetime.fromisoformat(last["started_at"]).timestamp() if last else 0
+        if _last_change <= last_ts:
+            return None
+        return run_backup("shutdown")
+    except Exception as e:  # never block shutdown
+        return {"status": "failed", "error": str(e)[:200]}
+
+
 def status() -> dict:
     cfg = _cfg()
     rows = db.query("SELECT * FROM backups ORDER BY id DESC LIMIT 30")
