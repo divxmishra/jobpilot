@@ -20,8 +20,10 @@ from ..config import settings
 
 ROLES = ("owner", "admin", "support", "user")
 STAFF_ROLES = ("owner", "admin", "support")
-SESSION_IDLE_DAYS = 7
-SESSION_ABSOLUTE_DAYS = 30
+SESSION_REMEMBER_DAYS = 30      # "Remember me" checked: maximum session lifetime
+SESSION_DEFAULT_HOURS = 24      # "Remember me" unchecked: maximum session lifetime
+SESSION_IDLE_DAYS = SESSION_REMEMBER_DAYS      # kept for callers that size the cookie
+SESSION_ABSOLUTE_DAYS = SESSION_REMEMBER_DAYS
 ELEVATION_HOURS = 12
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[A-Za-z]{2,}$")
 
@@ -50,36 +52,42 @@ def ip_hash(ip: str | None) -> str | None:
 
 
 # ------------------------------------------------------------------ passwords (scrypt)
+# scrypt cost: OWASP-recommended equivalent "N=2^14, r=8, p=5" (16 MiB per hash, fits small instances).
+# Older hashes (p=1) still verify and are upgraded transparently at the next successful sign-in.
+SCRYPT_N, SCRYPT_R = 2 ** 14, 8
+SCRYPT_P = int(os.getenv("JOBPILOT_SCRYPT_P", "5"))
+
+
 def hash_password(pw: str) -> str:
     salt = os.urandom(16)
-    dk = hashlib.scrypt(pw.encode(), salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
-    return "scrypt$16384$8$1$" + base64.b64encode(salt).decode() + "$" + base64.b64encode(dk).decode()
+    dk = hashlib.scrypt(pw.encode(), salt=salt, n=SCRYPT_N, r=SCRYPT_R, p=SCRYPT_P, dklen=32, maxmem=64 * 1024 * 1024)
+    return f"scrypt${SCRYPT_N}${SCRYPT_R}${SCRYPT_P}$" + base64.b64encode(salt).decode() + "$" + base64.b64encode(dk).decode()
+
+
+def needs_rehash(stored: str | None) -> bool:
+    try:
+        _, n, r, p, _salt, _dk = (stored or "").split("$")
+        return (int(n), int(r), int(p)) != (SCRYPT_N, SCRYPT_R, SCRYPT_P)
+    except ValueError:
+        return False
 
 
 def verify_password(pw: str, stored: str | None) -> bool:
     if not stored or not stored.startswith("scrypt$"):
         return False
     _, n, r, p, salt, dk = stored.split("$")
-    calc = hashlib.scrypt(pw.encode(), salt=base64.b64decode(salt), n=int(n), r=int(r), p=int(p), dklen=32)
+    calc = hashlib.scrypt(pw.encode(), salt=base64.b64decode(salt), n=int(n), r=int(r), p=int(p), dklen=32, maxmem=64 * 1024 * 1024)
     return hmac.compare_digest(calc, base64.b64decode(dk))
 
 
 def password_problems(pw: str, email: str = "") -> list[str]:
-    probs = []
-    if len(pw) < 10:
-        probs.append("Use at least 10 characters")
-    if len(pw) > 200:
-        probs.append("Use at most 200 characters")
-    if pw.lower() in {"password123", "1234567890", "qwertyuiop"} or (email and pw.lower() == email.lower()):
-        probs.append("Choose a less guessable password")
-    if pw.isdigit() or pw.isalpha():
-        probs.append("Mix letters with numbers or symbols")
-    return probs
+    from .security import password_problems as _pp
+    return _pp(pw, email)
 
 
 # ------------------------------------------------------------------ users
 PUBLIC_USER_FIELDS = ("id", "email", "name", "role", "status", "email_verified", "totp_enabled", "created_at", "last_login_at",
-                      "profile_completed_at", "analytics_opt_out")
+                      "profile_completed_at", "analytics_opt_out", "phone", "phone_verified", "security_hold_until")
 
 
 def public_user(u: dict | None) -> dict | None:
@@ -98,7 +106,7 @@ def get_user_by_email(email: str) -> dict | None:
 
 
 def create_user(email: str, password: str | None, name: str | None, *, role: str = "user", google_sub: str | None = None,
-                email_verified: bool = False) -> dict:
+                email_verified: bool = False, policy_checked: bool = False) -> dict:
     email = email.strip().lower()
     if not EMAIL_RE.match(email):
         raise ValueError("Enter a valid email address")
@@ -106,7 +114,7 @@ def create_user(email: str, password: str | None, name: str | None, *, role: str
         raise ValueError("Invalid role")
     if get_user_by_email(email):
         raise ValueError("An account with this email already exists")
-    if password is not None:
+    if password is not None and not policy_checked:
         probs = password_problems(password, email)
         if probs:
             raise ValueError("; ".join(probs))
@@ -164,18 +172,15 @@ def record_attempt(ip: str | None, email: str | None, success: bool) -> None:
 
 
 # ------------------------------------------------------------------ sessions
-SESSION_SHORT_IDLE_HOURS = 12   # "Keep me signed in" unchecked
-
-
-def _idle(remember: bool) -> timedelta:
-    return timedelta(days=SESSION_IDLE_DAYS) if remember else timedelta(hours=SESSION_SHORT_IDLE_HOURS)
+def _lifetime(remember: bool) -> timedelta:
+    return timedelta(days=SESSION_REMEMBER_DAYS) if remember else timedelta(hours=SESSION_DEFAULT_HOURS)
 
 
 def create_session(user_id: int, user_agent: str | None, ip: str | None, remember: bool = True) -> str:
     token = secrets.token_urlsafe(32)
     now = _now()
     db.execute("INSERT INTO sessions(id, user_id, created_at, last_seen_at, expires_at, user_agent, ip_hash, remember) VALUES (?,?,?,?,?,?,?,?)",
-               (_h("session:" + token), user_id, iso(now), iso(now), iso(now + _idle(remember)),
+               (_h("session:" + token), user_id, iso(now), iso(now), iso(now + _lifetime(remember)),
                 (user_agent or "")[:200], ip_hash(ip), 1 if remember else 0))
     db.execute("UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?", (iso(now), iso(now), user_id))
     return token
@@ -190,15 +195,15 @@ def session_from_token(token: str | None) -> tuple[dict, dict] | None:
     if not s:
         return None
     now = _now()
-    if parse(s["expires_at"]) < now or parse(s["created_at"]) + timedelta(days=SESSION_ABSOLUTE_DAYS) < now:
+    # Hard maximum lifetime from creation (24 h, or 30 days with "Remember me"), enforced server-side.
+    if parse(s["expires_at"]) < now or parse(s["created_at"]) + _lifetime(bool(s.get("remember", 1))) < now:
         db.execute("UPDATE sessions SET revoked = 1 WHERE id = ?", (sid,))
         return None
     u = get_user(s["user_id"])
     if not u or u["status"] != "active":
         return None
     if (now - parse(s["last_seen_at"])).total_seconds() > 300:
-        db.execute("UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?",
-                   (iso(now), iso(now + _idle(bool(s.get("remember", 1)))), sid))
+        db.execute("UPDATE sessions SET last_seen_at = ? WHERE id = ?", (iso(now), sid))
     return s, u
 
 

@@ -114,6 +114,23 @@ async function userDetail(ctx, id) {
     if (res?.result?.link) modal({ title: "Password reset link", body: h("div", { class: "stack" }, callout("warn", res.result.note), h("code", { style: { wordBreak: "break-all" } }, res.result.link)) });
     if (body.action === "delete") ctx.navigate("/admin/users"); else userDetail(ctx, id);
   };
+  function manualRecovery() {
+    const method = h("select", { id: "mr-method" }, [["", "Choose…"], ["support_ticket_from_registered_email", "Request came from the registered email"],
+      ["verified_phone_call", "Phone call to the verified number"], ["video_call_with_id", "Video call with photo ID"],
+      ["account_details_match", "Account details matched (several private facts)"], ["other", "Other (describe)"]].map(([v, l]) => h("option", { value: v }, l)));
+    const note = h("textarea", { id: "mr-note", rows: 3, placeholder: "What exactly did you check? (at least 20 characters)" });
+    const out = h("div");
+    const go = h("button", { class: "btn btn-primary" }, "Issue single-use link");
+    const m = modal({ title: "Manual account recovery", body: h("div", { class: "stack" },
+      callout("warn", "Only for account holders who can't access their email. Verify identity first; this action is audited and the account holder is alerted."),
+      h("label", { class: "field", for: "mr-method" }, "How did you verify identity?", method), h("label", { class: "field", for: "mr-note" }, "Verification notes", note), out),
+      footer: [h("button", { class: "btn", onclick: () => m.close() }, "Cancel"), go] });
+    go.addEventListener("click", async () => {
+      try { const r = await post(`/api/admin/users/${id}/action`, { action: "password_reset_link", verification_method: method.value, note: note.value.trim() });
+        mount(out, h("div", { class: "stack" }, callout("warn", r.result.note), h("code", { style: { wordBreak: "break-all" } }, r.result.link))); go.disabled = true; }
+      catch (er) { mount(out, callout("danger", er.message)); }
+    });
+  }
   const planSel = h("select", null, plans.map((p) => h("option", { value: p.code }, p.name)));
   const days = h("input", { type: "number", min: 1, max: 3650, value: 30, style: { width: "90px" } });
   const roleSel = h("select", null, ["user", "support", "admin"].map((x) => h("option", { value: x, selected: u.role === x }, x)));
@@ -143,7 +160,8 @@ async function userDetail(ctx, id) {
           h("div", { class: "row" }, u.status === "active" ? h("button", { class: "btn btn-sm btn-danger", onclick: (e) => action(e.currentTarget, { action: "suspend" }, `Suspend ${u.email}? They'll be signed out immediately.`) }, "Suspend")
             : h("button", { class: "btn btn-sm", onclick: (e) => action(e.currentTarget, { action: "reactivate" }) }, "Reactivate"),
             h("button", { class: "btn btn-sm", onclick: (e) => action(e.currentTarget, { action: "reset_sessions" }, "Sign this user out everywhere?") }, "Sign out everywhere"),
-            h("button", { class: "btn btn-sm", onclick: (e) => action(e.currentTarget, { action: "password_reset_link" }) }, "Password reset link"),
+            h("button", { class: "btn btn-sm", onclick: () => manualRecovery() }, "Manual recovery link"),
+            h("button", { class: "btn btn-sm btn-danger", onclick: (e) => action(e.currentTarget, { action: "mark_compromised" }, `Mark ${u.email} as compromised? All sessions end and a password reset is required. Their data is kept.`) }, "Mark compromised"),
             h("button", { class: "btn btn-sm", onclick: (e) => action(e.currentTarget, { action: "reset_usage" }, "Reset this user's usage counters?") }, "Reset usage")),
           h("div", { class: "row" }, h("span", { class: "small" }, "Days"), days,
             h("button", { class: "btn btn-sm", onclick: (e) => action(e.currentTarget, { action: "extend_trial", days: Number(days.value) }) }, "Extend trial"),

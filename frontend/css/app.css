@@ -671,3 +671,17 @@ dl.kv { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0
 /* centred cards must shrink on small screens (grid tracks otherwise grow to the card width) */
 .auth-wrap, .login-wrap { grid-template-columns: minmax(0, 1fr); justify-items: center; }
 .auth-card, .login-card { width: 100% !important; max-width: 440px; }
+
+/* account security */
+.pw-rules { margin: 6px 0 0; padding-left: 18px; color: var(--text-3); font-size: 12.5px; display: grid; gap: 1px; }
+.pw-missing { margin: 4px 0 0; padding-left: 18px; }
+.otp-input { font-family: var(--mono); font-size: 24px; letter-spacing: .5em; text-align: center; max-width: 240px; padding-left: .5em; }
+.phone-row { display: grid; grid-template-columns: minmax(0, 120px) minmax(0, 1fr); gap: 8px; }
+.phone-row select { min-width: 0; }
+.captcha-box:empty { display: none; }
+.captcha-box { display: flex; justify-content: center; }
+hr.sep { border: 0; border-top: 1px solid var(--border); width: 100%; margin: 4px 0; }
+.recover-alt summary { cursor: pointer; color: var(--brand-text); }
+@media (max-width: 340px) { .phone-row { grid-template-columns: minmax(0, 1fr); } }
+.phone-row select { padding-right: 4px; }
+.auth-card .field-error { display: block; }

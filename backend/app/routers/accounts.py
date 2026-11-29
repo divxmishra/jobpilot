@@ -12,20 +12,26 @@ from .. import audit, db
 from ..config import settings
 from ..context import current_user, uid
 from ..files import data_path
-from ..services import auth, emailer, entitlements, roadmap, tracking
+from ..services import auth, emailer, entitlements, roadmap, security, sms, tracking
 
 router = APIRouter(tags=["accounts"])
 COOKIE = "jp_session"
 
 
+class SecurityDenied(Exception):
+    """Raised by sensitive-action guards; rendered as {detail, code} with HTTP 403 (see main.py)."""
+    def __init__(self, message: str, code: str, status: int = 403):
+        super().__init__(message)
+        self.code, self.status = code, status
+
+
 def _ip(request: Request) -> str | None:
-    fwd = request.headers.get("x-forwarded-for")
-    return fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else None)
+    return security.client_ip(request)
 
 
 def _set_cookie(resp: Response, token: str, remember: bool = True) -> None:
     # remember=False -> browser-session cookie (cleared when the browser closes) plus a short server-side idle expiry
-    resp.set_cookie(COOKIE, token, max_age=auth.SESSION_IDLE_DAYS * 86400 if remember else None, httponly=True,
+    resp.set_cookie(COOKIE, token, max_age=auth.SESSION_REMEMBER_DAYS * 86400 if remember else None, httponly=True,
                     secure=settings.cookie_secure, samesite="lax", path="/")
 
 
@@ -53,7 +59,9 @@ def public_config():
             "maintenance_message": cfg["maintenance_message"] if cfg["maintenance_mode"] else None,
             "support_email": cfg.get("support_email") or None, "trial_days": cfg["trial_days"],
             "trial_plan": (entitlements.get_plan(code=cfg["trial_plan_code"]) or {}).get("name"),
-            "payments_enabled": False, "owner_exists": auth.owner_exists()}
+            "payments_enabled": False, "owner_exists": auth.owner_exists(), "sms_enabled": sms.configured(),
+            "captcha_enabled": security.captcha_configured(), "password_requirements": [r[1] for r in security.REQUIREMENTS],
+            "dial_codes": security.DIAL_CODES}
 
 
 @router.get("/api/public/plans")
@@ -90,9 +98,9 @@ def public_contact(body: ContactIn, request: Request):
         raise HTTPException(409, "Support requests are temporarily unavailable")
     if not auth.EMAIL_RE.match(body.email.strip()):
         raise HTTPException(422, "Enter a valid email address")
-    if auth.too_many_attempts(_ip(request), None, limit_ip=5, window_min=60):
-        raise HTTPException(429, "Too many messages. Please try again later.")
-    auth.record_attempt(_ip(request), None, False)  # counts toward the contact-form rate limit
+    wait = security.hit("contact", _ip(request), 5, 60)  # own counter, not shared with sign-in limits
+    if wait:
+        return _err(429, f"Too many messages. Please try again in {_wait_text(wait)}.", "rate_limited", retry_after=wait)
     now = db.now_iso()
     tid = db.execute("INSERT INTO support_tickets(email, subject, status, created_at, updated_at) VALUES (?,?,?,?,?)",
                      (body.email.strip().lower(), body.subject.strip(), "open", now, now))
@@ -101,6 +109,28 @@ def public_contact(body: ContactIn, request: Request):
 
 
 # ================================================================ session & auth
+def _err(status: int, message: str, code: str, **extra) -> JSONResponse:
+    headers = {"Retry-After": str(extra["retry_after"])} if extra.get("retry_after") else None
+    return JSONResponse({"detail": message, "code": code, **extra}, status_code=status, headers=headers)
+
+
+def _wait_text(seconds: int) -> str:
+    m, s = divmod(max(1, int(seconds)), 60)
+    return f"{m} min {s} s" if m and s else f"{m} min" if m else f"{s} s"
+
+
+def _otp_error(e: security.OtpError) -> JSONResponse:
+    extra = {"retry_after": e.retry_after} if e.retry_after else {}
+    return _err(e.status, str(e), e.code, **extra)
+
+
+def _start_session(response: Response, request: Request, user: dict, remember: bool) -> None:
+    # Session fixation protection: never keep a session id the browser already carried; always issue a fresh one.
+    auth.revoke_session(request.cookies.get(COOKIE))
+    token = auth.create_session(user["id"], request.headers.get("user-agent"), _ip(request), remember=remember)
+    _set_cookie(response, token, remember)
+
+
 @router.get("/api/session")
 def session(request: Request):
     u = current_user()
@@ -115,14 +145,11 @@ def session(request: Request):
 
 class RegisterIn(BaseModel):
     email: str = Field(max_length=200)
-    password: str = Field(max_length=200)
-    confirm_password: str | None = Field(default=None, max_length=200)
+    phone: str | None = Field(default=None, max_length=40)
+    password: str = Field(max_length=400)
+    confirm_password: str | None = Field(default=None, max_length=400)
     name: str | None = Field(default=None, max_length=120)
     accept_terms: bool = False
-
-
-def _err(status: int, message: str, code: str) -> JSONResponse:
-    return JSONResponse({"detail": message, "code": code}, status_code=status)
 
 
 @router.post("/api/auth/register")
@@ -130,51 +157,62 @@ def register(body: RegisterIn, request: Request, response: Response):
     if not entitlements.registration_open():
         return _err(403, "New registrations are currently closed. Existing users can still sign in.", "registration_closed")
     ip = _ip(request)
-    if auth.too_many_attempts(ip, None, limit_ip=10, window_min=60):
-        raise HTTPException(429, "Too many sign-up attempts from this network. Please try again in an hour.")
-    auth.record_attempt(ip, None, False)  # every attempt counts toward the per-IP sign-up limit
+    # Separate counters (not shared with login/contact): generous for attempts, stricter for accounts actually created.
+    wait = security.peek("regtry", ip, 30, 60)
+    if wait:
+        return _err(429, f"Too many sign-up attempts from this network. Try again in {_wait_text(wait)}.", "rate_limited", retry_after=wait)
+    security.record_hit("regtry", ip)
     name, email = (body.name or "").strip(), body.email.strip().lower()
+    errors: dict[str, str] = {}
     if not name:
-        raise HTTPException(422, "Enter your full name")
+        errors["name"] = "Enter your full name"
     if not auth.EMAIL_RE.match(email):
-        raise HTTPException(422, "Enter a valid email address")
-    probs = auth.password_problems(body.password, email)
-    if probs:
-        raise HTTPException(422, "; ".join(probs))
-    if body.confirm_password is not None and body.confirm_password != body.password:
-        raise HTTPException(422, "Passwords don't match")
+        errors["email"] = "Enter a valid email address"
+    phone, perr = security.normalize_phone(body.phone)
+    if perr:
+        errors["phone"] = perr
+    problems = security.password_problems(body.password, email, name) if body.password else [security.REQUIREMENTS[0][1]]
+    if problems:
+        errors["password"] = "; ".join(problems)
+    if body.confirm_password is None or body.confirm_password != body.password:
+        errors["confirm_password"] = "Passwords don't match"
     if not body.accept_terms:
-        raise HTTPException(422, "Please accept the terms and privacy policy to create an account")
+        errors["terms"] = "Please accept the terms and privacy policy to create an account"
+    if errors:
+        return JSONResponse({"detail": next(iter(errors.values())), "code": "validation", "errors": errors,
+                             "password_problems": problems}, status_code=422)
     if auth.get_user_by_email(email):
         return _err(409, "An account with this email already exists.", "email_exists")
+    wait = security.peek("regok", ip, 5, 60)
+    if wait:
+        return _err(429, f"Too many new accounts from this network. Try again in {_wait_text(wait)}.", "rate_limited", retry_after=wait)
     try:
-        user = auth.create_user(email, body.password, name)
+        user = auth.create_user(email, body.password, name, policy_checked=True)
     except ValueError as e:  # e.g. a concurrent request created the same email first
         if "already exists" in str(e):
             return _err(409, "An account with this email already exists.", "email_exists")
         raise
-    token = auth.create_session(user["id"], request.headers.get("user-agent"), ip)
-    _set_cookie(response, token)
+    db.execute("UPDATE users SET phone = ?, phone_verified = 0, password_changed_at = ? WHERE id = ?", (phone, db.now_iso(), user["id"]))
+    security.record_hit("regok", ip)
+    _start_session(response, request, user, remember=True)
+    security.log_login(user["id"], request, True, "register")
+    sent = False
     from ..context import as_user
     with as_user(user):
         tracking.event("registration", feature="auth", meta={"method": "email"})
-        _send_verification(user, request)
-    return {"ok": True, "user": auth.public_user(auth.get_user(user["id"])), "next": "/app/setup"}
-
-
-def _send_verification(user: dict, request: Request) -> bool:
-    if not emailer.configured() or user.get("email_verified"):
-        return False
-    tok = auth.issue_token(user["id"], "verify_email", 60 * 48)
-    return emailer.send(user["email"], "Verify your JobPilot email",
-                        f"Hi{(' ' + user['name']) if user.get('name') else ''},\n\nConfirm your email address:\n"
-                        f"{_base_url(request)}/verify-email?token={tok}\n\nThis link expires in 48 hours.")
+    if emailer.configured():
+        try:
+            sent = emailer.send_code(email, "verify_email", security.issue_otp(user["id"], "verify_email"), security.OTP_RULES["verify_email"][0])
+        except security.OtpError:
+            sent = False
+    return {"ok": True, "user": auth.public_user(auth.get_user(user["id"])), "next": "/app/setup", "verification_email_sent": sent}
 
 
 class LoginIn(BaseModel):
     email: str = Field(max_length=200)
-    password: str = Field(max_length=200)
-    remember: bool = True
+    password: str = Field(max_length=400)
+    remember: bool = False
+    captcha_token: str | None = Field(default=None, max_length=4000)
 
 
 @router.post("/api/auth/login")
@@ -182,22 +220,57 @@ def login(body: LoginIn, request: Request, response: Response):
     ip, email = _ip(request), body.email.strip().lower()
     if not auth.EMAIL_RE.match(email):
         raise HTTPException(422, "Enter a valid email address")
-    if auth.too_many_attempts(ip, email):
-        raise HTTPException(429, "Too many failed attempts. Please wait 15 minutes or reset your password.")
+    st = security.login_state(ip, email)
+    captcha_ok = False
+    if security.captcha_configured() and (st["captcha_risk"] or st["account_wait"]):
+        if not body.captcha_token:
+            return _err(403, "Please complete the verification check to continue.", "captcha_required", site_key=security.captcha_site_key())
+        captcha_ok = security.verify_captcha(body.captcha_token, ip)
+        if not captcha_ok:
+            return _err(403, "The verification check failed. Please try again.", "captcha_required", site_key=security.captcha_site_key())
+    if st["ip_wait"]:
+        return _err(429, f"Too many sign-in attempts from this network. Try again in {_wait_text(st['ip_wait'])}.", "rate_limited",
+                    retry_after=st["ip_wait"])
+    # A solved CAPTCHA lets a real person through an account cooldown caused by someone else guessing (anti lock-out).
+    if st["account_wait"] and not captcha_ok:
+        return _err(429, f"Too many incorrect attempts for this account. Try again in {_wait_text(st['account_wait'])}, "
+                         "or reset your password.", "rate_limited", retry_after=st["account_wait"])
     user = auth.get_user_by_email(email)
-    if not user or not auth.verify_password(body.password, user.get("password_hash")) or user["status"] == "deleted":
-        auth.record_attempt(ip, email, False)
-        raise HTTPException(401, "Incorrect email or password")
+    if not user or user["status"] == "deleted" or not auth.verify_password(body.password, user.get("password_hash")):
+        security.record_login(ip, email, False)
+        if user and user["status"] != "deleted":
+            security.log_login(user["id"], request, False, "password", "wrong_password")
+            n = st["account_failures"] + 1
+            if n >= 10 and n % 5 == 0:
+                security.alert(user, "repeated_failed_logins", request)
+        after = security.login_state(ip, email)
+        wait = max(after["account_wait"], after["ip_wait"])
+        extra = {"retry_after": wait} if wait else {}
+        msg = "Incorrect email or password" + (f". Too many attempts: try again in {_wait_text(wait)}." if wait else "")
+        return _err(401, msg, "invalid_credentials", **extra)
     if user["status"] == "suspended":
-        auth.record_attempt(ip, email, False)
-        raise HTTPException(403, "This account is suspended. Contact support if you think this is a mistake.")
-    auth.record_attempt(ip, email, True)
-    token = auth.create_session(user["id"], request.headers.get("user-agent"), ip, remember=body.remember)
-    _set_cookie(response, token, body.remember)
+        security.log_login(user["id"], request, False, "password", "suspended")
+        return _err(403, "This account is suspended. Contact support if you think this is a mistake.", "suspended")
+    if user.get("must_reset_password"):
+        security.log_login(user["id"], request, False, "password", "reset_required")
+        return _err(403, "For your security, this account needs a new password. Use Forgot password to set one.", "password_reset_required")
+    suspicious = st["account_failures"] >= security.ACCOUNT_FREE_FAILURES
+    security.record_login(ip, email, True)
+    if auth.needs_rehash(user["password_hash"]):
+        db.execute("UPDATE users SET password_hash = ? WHERE id = ?", (auth.hash_password(body.password), user["id"]))
+    new_device = security.is_new_device(user["id"], request)
+    had_history = bool(db.query_one("SELECT 1 FROM login_history WHERE user_id = ? AND success = 1 LIMIT 1", (user["id"],)))
+    security.log_login(user["id"], request, True, "password")
+    _start_session(response, request, user, body.remember)
+    if suspicious:
+        security.place_hold(user["id"])
+        security.alert(auth.get_user(user["id"]), "suspicious_login", request)
+    elif new_device and had_history:
+        security.alert(user, "new_device_login", request)
     from ..context import as_user
     with as_user(user):
         tracking.event("login", feature="auth", meta={"method": "password"})
-    return {"ok": True, "user": auth.public_user(user), "is_staff": user["role"] in auth.STAFF_ROLES}
+    return {"ok": True, "user": auth.public_user(auth.get_user(user["id"])), "is_staff": user["role"] in auth.STAFF_ROLES}
 
 
 @router.post("/api/auth/logout")
@@ -209,12 +282,18 @@ def logout(request: Request, response: Response):
     return {"ok": True}
 
 
+# ---------------------------------------------------------------- email verification (6-digit code)
 class TokenIn(BaseModel):
     token: str = Field(max_length=200)
 
 
+class CodeOnly(BaseModel):
+    code: str = Field(max_length=12)
+
+
 @router.post("/api/auth/verify-email")
-def verify_email(body: TokenIn):
+def verify_email_link(body: TokenIn):
+    """Legacy link-based verification (kept so any link already sent keeps working)."""
     user_id = auth.consume_token(body.token, "verify_email")
     if not user_id:
         raise HTTPException(400, "This verification link is invalid or has expired.")
@@ -222,67 +301,127 @@ def verify_email(body: TokenIn):
     return {"ok": True}
 
 
+@router.post("/api/auth/verify-email/send")
 @router.post("/api/auth/resend-verification")
-def resend_verification(request: Request):
+def send_verification_code(request: Request):
     u = current_user()
     if not u:
         raise HTTPException(401, "Sign in required")
     if u.get("email_verified"):
         return {"ok": True, "already_verified": True}
     if not emailer.configured():
-        raise HTTPException(409, "Email delivery isn't configured on this server yet, so verification emails can't be sent.")
-    key = u["email"] + "#verify"
-    if auth.too_many_attempts(None, key, limit_email=3, window_min=60):
-        raise HTTPException(429, "Verification email already sent several times. Please check your inbox and try again in an hour.")
-    auth.record_attempt(None, key, False)
-    if not _send_verification(u, request):
-        raise HTTPException(502, "The verification email couldn't be sent. Please try again later.")
+        return _err(409, "Email delivery isn't configured on this server yet, so verification codes can't be sent.", "email_unavailable")
+    try:
+        code = security.issue_otp(u["id"], "verify_email")
+    except security.OtpError as e:
+        return _otp_error(e)
+    if not emailer.send_code(u["email"], "verify_email", code, security.OTP_RULES["verify_email"][0]):
+        return _err(502, "The verification email couldn't be sent. Please try again in a minute.", "email_failed")
+    return {"ok": True, "to": security.mask_email(u["email"]), "expires_minutes": security.OTP_RULES["verify_email"][0],
+            "resend_after": security.OTP_RESEND_COOLDOWN_S}
+
+
+@router.post("/api/auth/verify-email/confirm")
+def confirm_verification_code(body: CodeOnly, request: Request):
+    u = current_user()
+    if not u:
+        raise HTTPException(401, "Sign in required")
+    if u.get("email_verified"):
+        return {"ok": True, "already_verified": True}
+    try:
+        security.verify_otp(u["id"], "verify_email", body.code)
+    except security.OtpError as e:
+        return _otp_error(e)
+    db.execute("UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?", (db.now_iso(), u["id"]))
+    security.event(u["id"], "email_verified", request)
     return {"ok": True}
 
 
+# ---------------------------------------------------------------- password recovery (email code)
 class ForgotIn(BaseModel):
     email: str = Field(max_length=200)
+
+
+GENERIC_FORGOT = "If an account exists for that email, we've sent a 6-digit code. It expires in 10 minutes."
 
 
 @router.post("/api/auth/forgot-password")
 def forgot(body: ForgotIn, request: Request):
     ip, email = _ip(request), body.email.strip().lower()
-    key = email + "#reset"
-    if auth.too_many_attempts(ip, key, limit_ip=10, limit_email=3, window_min=60):
-        raise HTTPException(429, "Too many reset requests. Please try again in an hour.")
-    auth.record_attempt(ip, key, False)
+    if not auth.EMAIL_RE.match(email):
+        raise HTTPException(422, "Enter a valid email address")
+    wait = security.hit("fpip", ip, 20, 60)
+    if wait:
+        return _err(429, f"Too many reset requests from this network. Try again in {_wait_text(wait)}.", "rate_limited", retry_after=wait)
     if not emailer.configured():
         return {"ok": False, "email_enabled": False,
-                "message": "Password reset by email isn't available yet. Contact support and an administrator can send you a secure reset link."}
-    user = auth.get_user_by_email(email) if auth.EMAIL_RE.match(email) else None
+                "message": "Password reset by email isn't available yet. Contact support and we'll verify your identity and help you reset it."}
+    # Cooldowns are keyed by the submitted address, whether or not an account exists, so responses don't reveal accounts.
+    wait = security.peek("fpem_cd", email, 1, 1) or security.peek("fpem", email, security.OTP_MAX_SENDS_PER_HOUR, 60)
+    if wait:
+        return _err(429, f"Please wait {_wait_text(wait)} before requesting another code.", "otp_cooldown", retry_after=wait)
+    security.record_hit("fpem_cd", email)
+    security.record_hit("fpem", email)
+    user = auth.get_user_by_email(email)
     if user and user["status"] == "active":
-        tok = auth.issue_token(user["id"], "reset_password", 60)
-        emailer.send(user["email"], "Reset your JobPilot password",
-                     f"Use this link within 60 minutes to set a new password:\n{_base_url(request)}/reset-password?token={tok}\n\n"
-                     "If you didn't ask for this, ignore this email.")
-    return {"ok": True, "email_enabled": True, "message": "If an account exists for that email, a reset link has been sent."}
+        code = security.issue_otp(user["id"], "reset_password", enforce_cooldown=False)
+        emailer.send_code(user["email"], "reset_password", code, security.OTP_RULES["reset_password"][0])
+    return {"ok": True, "email_enabled": True, "message": GENERIC_FORGOT, "resend_after": security.OTP_RESEND_COOLDOWN_S}
+
+
+class ForgotVerifyIn(BaseModel):
+    email: str = Field(max_length=200)
+    code: str = Field(max_length=12)
+
+
+@router.post("/api/auth/forgot-password/verify")
+def forgot_verify(body: ForgotVerifyIn, request: Request):
+    ip, email = _ip(request), body.email.strip().lower()
+    wait = security.hit("fpv", ip, 30, 15)
+    if wait:
+        return _err(429, f"Too many attempts. Try again in {_wait_text(wait)}.", "rate_limited", retry_after=wait)
+    generic = "That code isn't correct or has expired. Check the latest email or request a new code."
+    user = auth.get_user_by_email(email) if auth.EMAIL_RE.match(email) else None
+    if not user or user["status"] != "active":
+        return _err(400, generic, "otp_invalid")
+    try:
+        security.verify_otp(user["id"], "reset_password", body.code)
+    except security.OtpError as e:
+        if e.code == "otp_locked":
+            return _err(400, "Too many incorrect attempts. Request a new code.", "otp_locked")
+        return _err(400, generic, "otp_invalid")
+    return {"ok": True, "reset_token": auth.issue_token(user["id"], "reset_password_otp", 15)}
 
 
 class ResetIn(BaseModel):
     token: str = Field(max_length=200)
-    password: str = Field(max_length=200)
-    confirm_password: str | None = Field(default=None, max_length=200)
+    password: str = Field(max_length=400)
+    confirm_password: str | None = Field(default=None, max_length=400)
 
 
 @router.post("/api/auth/reset-password")
-def reset_password(body: ResetIn):
-    probs = auth.password_problems(body.password)
-    if probs:
-        raise HTTPException(422, "; ".join(probs))
+def reset_password(body: ResetIn, request: Request):
     if body.confirm_password is not None and body.confirm_password != body.password:
-        raise HTTPException(422, "Passwords don't match")
-    user_id = auth.consume_token(body.token, "reset_password")
+        return _err(422, "Passwords don't match", "validation")
+    probs = security.password_problems(body.password)
+    if probs:
+        return JSONResponse({"detail": "; ".join(probs), "code": "validation", "password_problems": probs}, status_code=422)
+    via_email = True
+    user_id = auth.consume_token(body.token, "reset_password_otp")
     if not user_id:
-        raise HTTPException(400, "This reset link is invalid or has expired.")
-    db.execute("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?", (auth.hash_password(body.password), db.now_iso(), user_id))
-    auth.revoke_user_sessions(user_id)
+        via_email = False
+        user_id = auth.consume_token(body.token, "reset_password")  # support-issued recovery link
+    if not user_id:
+        return _err(400, "This reset session is invalid or has expired. Start again from Forgot password.", "token_invalid")
+    u = auth.get_user(user_id)
+    db.execute("UPDATE users SET password_hash = ?, password_changed_at = ?, must_reset_password = 0, security_hold_until = NULL, "
+               "email_verified = CASE WHEN ? THEN 1 ELSE email_verified END, updated_at = ? WHERE id = ?",
+               (auth.hash_password(body.password), db.now_iso(), 1 if via_email else 0, db.now_iso(), user_id))
+    auth.revoke_user_sessions(user_id)  # every device, including this browser: the user signs in again manually
+    security.clear_account_failures(u["email"])
     tracking.event("password_reset", feature="auth", user_id=user_id)
-    return {"ok": True}
+    security.alert(auth.get_user(user_id), "password_reset", request)
+    return {"ok": True, "next": "/login?reset=1"}
 
 
 # ---------------------------------------------------------------- Google OAuth
@@ -307,16 +446,14 @@ def google_callback(request: Request, code: str = "", state: str = ""):
         raise HTTPException(404, "Google sign-in is not configured")
     import hmac as _hmac
     ip = _ip(request)
-    if auth.too_many_attempts(ip, None, limit_ip=30, window_min=15):
+    if security.hit("gcb", ip, 30, 15):
         return RedirectResponse("/login?error=rate_limited")
     expected, _, intent = (request.cookies.get("jp_oauth_state") or "").partition(".")
     if not code or not state or not expected or not _hmac.compare_digest(state, expected):
-        auth.record_attempt(ip, None, False)
         return RedirectResponse("/login?error=oauth_state")
     try:
         ident = auth.google_exchange(code, auth.google_redirect_uri(_base_url(request)))
     except Exception:
-        auth.record_attempt(ip, None, False)
         return RedirectResponse("/login?error=oauth_failed")
     if not ident["email_verified"]:
         return RedirectResponse("/login?error=email_unverified")
@@ -324,8 +461,15 @@ def google_callback(request: Request, code: str = "", state: str = ""):
         me, sess = current_user(), getattr(request.state, "session", None)
         if not me or not sess or me.get("google_sub") != ident["sub"]:
             return RedirectResponse("/app/account?reauth=failed")
-        auth.mark_reauth(sess["id"])
-        resp = RedirectResponse("/app/account?reauth=ok")
+        if emailer.configured():  # Google stands in for the password; the email code is still required
+            try:
+                emailer.send_code(me["email"], "step_up", security.issue_otp(me["id"], "step_up"), security.OTP_RULES["step_up"][0])
+            except security.OtpError:
+                pass
+            resp = RedirectResponse("/app/account?stepup=otp")
+        else:
+            auth.mark_reauth(sess["id"])
+            resp = RedirectResponse("/app/account?reauth=ok")
         resp.delete_cookie("jp_oauth_state", path="/api/auth/google")
         return resp
     # Link only by Google's stable subject id, or by an email Google reports as verified (checked above).
@@ -343,9 +487,12 @@ def google_callback(request: Request, code: str = "", state: str = ""):
         from ..context import as_user
         with as_user(user):
             tracking.event("registration", feature="auth", meta={"method": "google"})
-    token = auth.create_session(user["id"], request.headers.get("user-agent"), ip)
+    new_device = not is_new and security.is_new_device(user["id"], request)
+    security.log_login(user["id"], request, True, "google")
     resp = RedirectResponse("/app/setup" if is_new or not user.get("profile_completed_at") else "/app")
-    _set_cookie(resp, token)
+    _start_session(resp, request, user, remember=True)
+    if new_device:
+        security.alert(user, "new_device_login", request)
     resp.delete_cookie("jp_oauth_state", path="/api/auth/google")
     return resp
 
@@ -443,16 +590,21 @@ class AccountPatch(BaseModel):
 
 
 @router.get("/api/account")
-def account():
+def account(request: Request):
     u = auth.get_user(uid())
-    return {"user": auth.public_user(u), "usage": entitlements.usage_summary(), "email_enabled": emailer.configured()}
+    return {"user": auth.public_user(u), "usage": entitlements.usage_summary(), "email_enabled": emailer.configured(),
+            "sms_enabled": sms.configured(), "on_hold": security.on_hold(u), "hold_until": u.get("security_hold_until"),
+            "step_up_active": security.stepped_up(request.state.session), "google_configured": auth.google_configured(),
+            "password_requirements": [r[1] for r in security.REQUIREMENTS]}
 
 
 @router.patch("/api/account")
 def patch_account(body: AccountPatch):
     fields = {}
     if body.name is not None:
-        fields["name"] = body.name.strip() or None
+        if not body.name.strip():
+            raise HTTPException(422, "Enter your full name")
+        fields["name"] = body.name.strip()
     if body.analytics_opt_out is not None:
         fields["analytics_opt_out"] = 1 if body.analytics_opt_out else 0
     if fields:
@@ -461,29 +613,204 @@ def patch_account(body: AccountPatch):
     return {"user": auth.public_user(auth.get_user(uid()))}
 
 
+# ---------------------------------------------------------------- step-up verification for sensitive actions
+def require_step_up(request: Request, *, allow_on_hold: bool = False) -> dict:
+    """Sensitive actions need a recent password (or Google) re-check plus an email code. Returns the user or raises."""
+    u = auth.get_user(uid())
+    if not allow_on_hold and security.on_hold(u):
+        raise SecurityDenied("Sensitive actions are paused for 24 hours after an unusual sign-in. Reset your password "
+                             "(Forgot password) to lift this immediately.", "security_hold")
+    if not security.stepped_up(request.state.session):
+        raise SecurityDenied("Please confirm it's you first.", "step_up_required")
+    return u
+
+
+class StepUpIn(BaseModel):
+    password: str | None = Field(default=None, max_length=400)
+
+
+@router.post("/api/account/step-up/start")
+def step_up_start(body: StepUpIn, request: Request):
+    u = auth.get_user(uid())
+    if not u["password_hash"]:
+        return _err(409, "Confirm it's you with Google.", "google_reauth", url="/api/auth/google/start?intent=reauth")
+    wait = security.peek("stepup", str(u["id"]), 5, 15)
+    if wait:
+        return _err(429, f"Too many incorrect passwords. Try again in {_wait_text(wait)}.", "rate_limited", retry_after=wait)
+    if not auth.verify_password(body.password or "", u["password_hash"]):
+        security.record_hit("stepup", str(u["id"]))
+        return _err(401, "Your password is incorrect", "invalid_password")
+    if not emailer.configured():
+        auth.mark_reauth(request.state.session["id"])
+        return {"ok": True, "otp_required": False, "verified": True, "minutes": security.STEP_UP_MINUTES,
+                "note": "Email isn't configured on this server yet, so only your password could be checked."}
+    try:
+        code = security.issue_otp(u["id"], "step_up")
+    except security.OtpError as e:
+        return _otp_error(e)
+    if not emailer.send_code(u["email"], "step_up", code, security.OTP_RULES["step_up"][0]):
+        return _err(502, "We couldn't send the code. Please try again in a minute.", "email_failed")
+    return {"ok": True, "otp_required": True, "to": security.mask_email(u["email"]), "expires_minutes": security.OTP_RULES["step_up"][0],
+            "resend_after": security.OTP_RESEND_COOLDOWN_S}
+
+
+@router.post("/api/account/step-up/verify")
+def step_up_verify(body: CodeOnly, request: Request):
+    try:
+        security.verify_otp(uid(), "step_up", body.code)
+    except security.OtpError as e:
+        return _otp_error(e)
+    auth.mark_reauth(request.state.session["id"])
+    security.event(uid(), "step_up_verified", request)
+    return {"ok": True, "verified": True, "minutes": security.STEP_UP_MINUTES}
+
+
+# ---------------------------------------------------------------- password
 class PasswordChange(BaseModel):
-    current_password: str | None = Field(default=None, max_length=200)
-    new_password: str = Field(max_length=200)
+    current_password: str | None = Field(default=None, max_length=400)
+    new_password: str = Field(max_length=400)
+    confirm_password: str | None = Field(default=None, max_length=400)
 
 
 @router.post("/api/account/password")
 def change_password(body: PasswordChange, request: Request):
     u = auth.get_user(uid())
-    if u["password_hash"] and not auth.verify_password(body.current_password or "", u["password_hash"]):
-        raise HTTPException(401, "Your current password is incorrect")
-    if not u["password_hash"] and not auth.recently_reauthed(request.state.session):
+    if u["password_hash"]:
+        wait = security.peek("pwchange", str(u["id"]), 5, 15)
+        if wait:
+            return _err(429, f"Too many incorrect passwords. Try again in {_wait_text(wait)}.", "rate_limited", retry_after=wait)
+        if not auth.verify_password(body.current_password or "", u["password_hash"]):
+            security.record_hit("pwchange", str(u["id"]))
+            return _err(401, "Your current password is incorrect", "invalid_password")
+    elif not security.stepped_up(request.state.session):
         return _err(403, "Confirm it's you with Google first, then set your password.", "reauth_required")
-    probs = auth.password_problems(body.new_password, u["email"])
+    if body.confirm_password is not None and body.confirm_password != body.new_password:
+        return _err(422, "Passwords don't match", "validation")
+    probs = security.password_problems(body.new_password, u["email"], u.get("name") or "")
     if probs:
-        raise HTTPException(422, "; ".join(probs))
-    db.execute("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?", (auth.hash_password(body.new_password), db.now_iso(), u["id"]))
-    auth.revoke_user_sessions(u["id"], except_sid=request.state.session["id"])
-    return {"ok": True}
+        return JSONResponse({"detail": "; ".join(probs), "code": "validation", "password_problems": probs}, status_code=422)
+    if u["password_hash"] and auth.verify_password(body.new_password, u["password_hash"]):
+        return _err(422, "Choose a password different from your current one", "validation")
+    db.execute("UPDATE users SET password_hash = ?, password_changed_at = ?, updated_at = ? WHERE id = ?",
+               (auth.hash_password(body.new_password), db.now_iso(), db.now_iso(), u["id"]))
+    revoked = auth.revoke_user_sessions(u["id"], except_sid=request.state.session["id"])
+    security.clear_account_failures(u["email"])
+    security.alert(u, "password_changed", request)
+    return {"ok": True, "revoked": revoked}
+
+
+# ---------------------------------------------------------------- email change (password + code to old email, then code to new email)
+class EmailChangeIn(BaseModel):
+    new_email: str = Field(max_length=200)
+
+
+@router.post("/api/account/email/start")
+def email_change_start(body: EmailChangeIn, request: Request):
+    u = require_step_up(request)
+    if not emailer.configured():
+        return _err(409, "Changing your email needs email delivery, which isn't configured on this server yet.", "email_unavailable")
+    new = body.new_email.strip().lower()
+    if not auth.EMAIL_RE.match(new):
+        return _err(422, "Enter a valid email address", "validation")
+    if new == u["email"].lower():
+        return _err(422, "That's already your email address", "validation")
+    if auth.get_user_by_email(new):
+        return _err(409, "This email address can't be used. Choose a different one.", "email_unavailable_for_use")
+    try:
+        code = security.issue_otp(u["id"], "email_change_new", target=new)
+    except security.OtpError as e:
+        return _otp_error(e)
+    if not emailer.send_code(new, "email_change_new", code, security.OTP_RULES["email_change_new"][0]):
+        return _err(502, "We couldn't send the code to the new address. Check it and try again.", "email_failed")
+    return {"ok": True, "to": security.mask_email(new), "expires_minutes": security.OTP_RULES["email_change_new"][0],
+            "resend_after": security.OTP_RESEND_COOLDOWN_S}
+
+
+@router.post("/api/account/email/confirm")
+def email_change_confirm(body: CodeOnly, request: Request, response: Response):
+    u = require_step_up(request)
+    try:
+        row = security.verify_otp(u["id"], "email_change_new", body.code)
+    except security.OtpError as e:
+        return _otp_error(e)
+    new, old = row["target"], u["email"]
+    if auth.get_user_by_email(new):
+        return _err(409, "This email address can't be used. Choose a different one.", "email_unavailable_for_use")
+    db.execute("UPDATE users SET email = ?, email_verified = 1, updated_at = ? WHERE id = ?", (new, db.now_iso(), u["id"]))
+    auth.revoke_user_sessions(u["id"])  # all sessions, including this one: sign in again with the new address
+    response.delete_cookie(COOKIE, path="/")
+    fresh = auth.get_user(u["id"])
+    security.alert(fresh, "email_changed_old", request, to=old, extra=f"New address: {security.mask_email(new)}")
+    security.alert(fresh, "email_changed_new", request, to=new)
+    return {"ok": True, "relogin": True, "next": "/login?email_changed=1"}
+
+
+# ---------------------------------------------------------------- phone
+class PhoneIn(BaseModel):
+    phone: str = Field(max_length=40)
+
+
+@router.put("/api/account/phone")
+def change_phone(body: PhoneIn, request: Request):
+    u = require_step_up(request)
+    phone, err = security.normalize_phone(body.phone)
+    if err:
+        return _err(422, err, "validation")
+    if phone == u.get("phone"):
+        return _err(422, "That's already your phone number", "validation")
+    if sms.configured():
+        try:
+            code = security.issue_otp(u["id"], "verify_phone", target=phone)
+        except security.OtpError as e:
+            return _otp_error(e)
+        if not sms.send(phone, f"Your JobPilot code is {code}. It expires in 5 minutes."):
+            return _err(502, "We couldn't send the SMS. Check the number and try again.", "sms_failed")
+        return {"ok": True, "otp_sent": True, "to": security.mask_phone(phone)}
+    # No free SMS provider: save as unverified. Unverified numbers are never used for recovery or second factors.
+    db.execute("UPDATE users SET phone = ?, phone_verified = 0, updated_at = ? WHERE id = ?", (phone, db.now_iso(), u["id"]))
+    security.alert(u, "phone_changed", request, extra=f"New number: {security.mask_phone(phone)} (not verified)")
+    return {"ok": True, "otp_sent": False, "saved": True, "verified": False}
+
+
+@router.post("/api/account/phone/send-code")
+def phone_send_code(request: Request):
+    u = auth.get_user(uid())
+    if not sms.configured():
+        return _err(409, "Phone verification by SMS isn't available yet. Your number is saved but unverified; that's fine for now.",
+                    "sms_unavailable")
+    if not u.get("phone"):
+        return _err(422, "Add a phone number first", "validation")
+    try:
+        code = security.issue_otp(u["id"], "verify_phone", target=u["phone"])
+    except security.OtpError as e:
+        return _otp_error(e)
+    if not sms.send(u["phone"], f"Your JobPilot code is {code}. It expires in 5 minutes."):
+        return _err(502, "We couldn't send the SMS. Please try again later.", "sms_failed")
+    return {"ok": True, "to": security.mask_phone(u["phone"])}
+
+
+@router.post("/api/account/phone/verify")
+def phone_verify(body: CodeOnly, request: Request):
+    u = auth.get_user(uid())
+    try:
+        row = security.verify_otp(u["id"], "verify_phone", body.code)
+    except security.OtpError as e:
+        return _otp_error(e)
+    changed = row["target"] != u.get("phone")
+    if changed and not security.stepped_up(request.state.session):
+        return _err(403, "Please confirm it's you first.", "step_up_required")
+    db.execute("UPDATE users SET phone = ?, phone_verified = 1, updated_at = ? WHERE id = ?", (row["target"], db.now_iso(), u["id"]))
+    if changed:
+        security.alert(u, "phone_changed", request, extra=f"New number: {security.mask_phone(row['target'])} (verified)")
+    else:
+        security.event(u["id"], "phone_verified", request)
+    return {"ok": True, "verified": True}
 
 
 USER_TABLES = ["outreach_drafts", "contacts", "applications", "resumes", "jobs", "profile_versions", "uploads", "companies",
                "notifications", "tasks", "discovery_runs", "ai_usage", "audit_events", "user_settings", "skill_progress",
-               "roadmap_snapshots", "usage_counters", "user_overrides", "trials", "sessions", "auth_tokens"]
+               "roadmap_snapshots", "usage_counters", "user_overrides", "trials", "sessions", "auth_tokens",
+               "otp_codes", "login_history", "security_events"]
 
 
 def delete_user_data(user_id: int, keep_account_row: bool = False) -> None:
@@ -498,13 +825,14 @@ def delete_user_data(user_id: int, keep_account_row: bool = False) -> None:
         conn.execute("DELETE FROM subscriptions WHERE user_id = ?", (user_id,))
         if keep_account_row:
             conn.execute("UPDATE users SET status = 'deleted', email = ?, name = NULL, password_hash = NULL, google_sub = NULL, "
-                         "totp_secret = NULL, deleted_at = ? WHERE id = ?", (f"deleted-{user_id}@deleted.invalid", db.now_iso(), user_id))
+                         "totp_secret = NULL, phone = NULL, deleted_at = ? WHERE id = ?", (f"deleted-{user_id}@deleted.invalid", db.now_iso(), user_id))
         else:
             conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
     from ..services.backups import _force_rmtree
     _force_rmtree(data_path("users", str(user_id)))
 
 
+# ---------------------------------------------------------------- sessions, login history, export, compromise
 @router.get("/api/account/sessions")
 def my_sessions(request: Request):
     sess = request.state.session
@@ -518,31 +846,72 @@ def revoke_my_session(ref: str, request: Request):
     if not auth.revoke_session_ref(uid(), ref):
         raise HTTPException(404, "Session not found")
     tracking.event("session_revoked", feature="auth")
+    security.event(uid(), "session_revoked", request)
     return {"ok": True}
 
 
 @router.post("/api/account/sessions/revoke-others")
 def revoke_other_sessions(request: Request):
-    n = auth.revoke_user_sessions(uid(), except_sid=request.state.session["id"])
+    u = require_step_up(request, allow_on_hold=True)  # protective, so still allowed during a security hold
+    n = auth.revoke_user_sessions(u["id"], except_sid=request.state.session["id"])
     tracking.event("session_revoked", feature="auth", meta={"count": n})
+    security.alert(u, "sessions_revoked", request)
     return {"ok": True, "revoked": n}
+
+
+@router.get("/api/account/login-history")
+def login_history():
+    from datetime import datetime, timedelta, timezone
+    since = (datetime.now(timezone.utc) - timedelta(days=security.LOGIN_HISTORY_DAYS)).replace(microsecond=0).isoformat()
+    rows = db.query("SELECT at, success, method, browser, os, country, reason FROM login_history WHERE user_id = ? AND at >= ? "
+                    "ORDER BY id DESC LIMIT 300", (uid(), since))
+    return {"retention_days": security.LOGIN_HISTORY_DAYS, "entries": rows}
+
+
+@router.get("/api/account/security-export")
+def security_export(request: Request):
+    u = require_step_up(request)
+    data = {
+        "generated_at": db.now_iso(),
+        "note": "Security data for your JobPilot account. Passwords, password hashes, one-time codes and session tokens are never included.",
+        "account": {k: u.get(k) for k in ("id", "email", "name", "phone", "phone_verified", "email_verified", "role", "status", "created_at",
+                                          "last_login_at", "password_changed_at", "security_hold_until")}
+                   | {"has_password": bool(u.get("password_hash")), "google_linked": bool(u.get("google_sub"))},
+        "active_sessions": [{k: v for k, v in s.items()} for s in auth.list_user_sessions(u["id"], request.state.session["id"])],
+        "login_history": db.query("SELECT at, success, method, browser, os, country, reason FROM login_history WHERE user_id = ? "
+                                  "ORDER BY id DESC", (u["id"],)),
+        "security_events": db.query("SELECT at, type, detail, browser, os, alerted FROM security_events WHERE user_id = ? ORDER BY id DESC",
+                                    (u["id"],)),
+    }
+    data["security_alerts"] = [e for e in data["security_events"] if e["alerted"]]
+    security.event(u["id"], "security_export", request)
+    import json as _json
+    return Response(_json.dumps(data, indent=2), media_type="application/json",
+                    headers={"Content-Disposition": 'attachment; filename="jobpilot-security-export.json"', "Cache-Control": "no-store"})
+
+
+@router.post("/api/account/secure")
+def secure_account(request: Request, response: Response):
+    """"This wasn't me": sign out everywhere and (for password accounts) require a password reset before the next sign-in.
+    Resumes, profile, jobs and applications are untouched."""
+    u = auth.get_user(uid())
+    db.execute("UPDATE users SET must_reset_password = ?, updated_at = ? WHERE id = ?", (1 if u["password_hash"] else 0, db.now_iso(), u["id"]))
+    auth.revoke_user_sessions(u["id"])
+    response.delete_cookie(COOKIE, path="/")
+    security.alert(u, "account_secured", request)
+    return {"ok": True, "next": "/forgot-password" if u["password_hash"] else "/login"}
 
 
 class DeleteAccountIn(BaseModel):
     confirm: str
-    password: str | None = Field(default=None, max_length=200)
+    password: str | None = Field(default=None, max_length=400)  # accepted for backwards compatibility; step-up is what's checked
 
 
 @router.post("/api/account/delete")
 def delete_account(body: DeleteAccountIn, request: Request, response: Response):
-    u = auth.get_user(uid())
     if body.confirm != "DELETE MY ACCOUNT":
         raise HTTPException(422, "Type DELETE MY ACCOUNT exactly to confirm")
-    if u["password_hash"]:
-        if not auth.verify_password(body.password or "", u["password_hash"]):
-            raise HTTPException(401, "Password is incorrect")
-    elif not auth.recently_reauthed(request.state.session):
-        return _err(403, "Confirm it's you with Google first, then delete your account.", "reauth_required")
+    u = require_step_up(request)
     if u["role"] == "owner":
         raise HTTPException(409, "The owner account can't be deleted from here. Transfer ownership first.")
     tracking.event("account_deleted", feature="privacy", user_id=None)

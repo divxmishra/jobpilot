@@ -32,9 +32,9 @@ export function siteNav(session) {
   return header;
 }
 
-export function openContact(cfg = {}) {
+export function openContact(cfg = {}, { subject: presetSubject = "" } = {}) {
   const email = h("input", { type: "email", id: "c-email", required: true, autocomplete: "email" });
-  const subject = h("input", { type: "text", id: "c-subject", required: true });
+  const subject = h("input", { type: "text", id: "c-subject", required: true, value: presetSubject });
   const msg = h("textarea", { id: "c-msg", required: true, rows: 4 });
   const out = h("div", { role: "status" });
   const btn = h("button", { class: "btn btn-primary" }, "Send message");

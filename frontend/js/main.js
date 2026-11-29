@@ -144,8 +144,8 @@ async function paintBanners() {
   } catch { /* banners are best-effort */ }
   const u = state.session?.user;
   if (u && !u.email_verified && state.session.config?.email_enabled && !sessionStorage.getItem("jp-verify-dismissed")) {
-    const bar = h("div", { class: "banner subtle", role: "status" }, icon("mail", 16), h("span", null, `Confirm your email (${u.email}) using the link we sent you.`),
-      h("button", { class: "btn btn-sm", onclick: async (e) => { try { const r = await post("/api/auth/resend-verification"); toast(r.already_verified ? "Your email is already verified" : "Verification email sent", "success"); e.target.disabled = true; } catch (er) { toast(er.message, "error"); } } }, "Resend email"),
+    const bar = h("div", { class: "banner subtle", role: "status" }, icon("mail", 16), h("span", null, `Please verify your email (${u.email}). It isn't required to use JobPilot, but it protects your account.`),
+      h("button", { class: "btn btn-sm", onclick: async () => { const { verifyEmailDialog } = await import("./pages/account.js"); verifyEmailDialog(() => { bar.remove(); refreshSession(); }); } }, "Verify now"),
       h("button", { class: "btn btn-ghost btn-icon btn-sm", "aria-label": "Dismiss for now", onclick: () => { sessionStorage.setItem("jp-verify-dismissed", "1"); bar.remove(); } }, icon("x", 14)));
     bannerEl.append(bar);
   }

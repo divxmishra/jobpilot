@@ -17,7 +17,7 @@ from . import audit, db, tasks
 from .config import ensure_dirs, settings
 from .context import NoUserContext, reset, set_user
 from .routers import accounts, admin, documents, jobs, profile, system
-from .services import auth, backups, discovery, emailer, entitlements, resume_parser
+from .services import auth, backups, discovery, emailer, entitlements, resume_parser, security
 
 log = logging.getLogger("jobpilot")
 _maint_stop = threading.Event()
@@ -42,6 +42,7 @@ def _maintenance_loop():
                 db.execute("UPDATE trials SET reminder_sent_at = ? WHERE user_id = ?", (now.isoformat(), t["user_id"]))
             for t in db.query("SELECT user_id FROM trials WHERE status = 'active' AND ends_at <= ?", (now.isoformat(),)):
                 entitlements.trial_info(t["user_id"])  # marks expired + notifies
+            security.cleanup()  # 90-day login history, 365-day security events, expired codes and old throttle rows
         except Exception:
             log.exception("maintenance loop error")
         finally:
@@ -81,6 +82,9 @@ PUBLIC_API = ("/api/health", "/api/session", "/api/public/", "/api/auth/", "/api
 CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
        "font-src 'self' https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; "
        "base-uri 'self'; form-action 'self' https://accounts.google.com")
+# Cloudflare Turnstile (risk-based CAPTCHA) needs its script and iframe origin, but only when it is configured.
+CSP_CAPTCHA = CSP.replace("script-src 'self'", "script-src 'self' https://challenges.cloudflare.com") + \
+    "; frame-src https://challenges.cloudflare.com"
 _rate: dict[str, deque] = defaultdict(deque)
 _rate_cfg = {"t": 0.0, "limit": 300}
 
@@ -120,7 +124,7 @@ async def guard(request: Request, call_next):
             is_staff = bool(user and user["role"] in auth.STAFF_ROLES)
             if not is_public and not is_staff and entitlements.system()["maintenance_mode"]:
                 return JSONResponse({"detail": entitlements.system()["maintenance_message"], "maintenance": True}, 503)
-            ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (request.client.host if request.client else "?")
+            ip = security.client_ip(request) or "?"
             if settings.env != "test" and _rate_limited(f"u{user['id']}" if user else f"ip{auth.ip_hash(ip)}"):
                 return JSONResponse({"detail": "Too many requests. Please slow down."}, 429)
         response = await call_next(request)
@@ -129,7 +133,7 @@ async def guard(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "same-origin"
     response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Content-Security-Policy"] = CSP
+    response.headers["Content-Security-Policy"] = CSP_CAPTCHA if security.captcha_configured() else CSP
     if settings.is_production:
         response.headers["Strict-Transport-Security"] = "max-age=31536000"
     if path.startswith("/api/"):
@@ -160,6 +164,11 @@ async def feature_locked(_, exc):
 @app.exception_handler(NoUserContext)
 async def no_user(_, exc):
     return _err(401, "Sign in required")
+
+
+@app.exception_handler(accounts.SecurityDenied)
+async def security_denied(_, exc):
+    return JSONResponse({"detail": str(exc), "code": exc.code}, exc.status)
 
 
 @app.exception_handler(ValueError)

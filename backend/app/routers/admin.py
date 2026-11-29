@@ -229,6 +229,7 @@ class UserAction(BaseModel):
     plan_code: str | None = None
     role: str | None = None
     note: str | None = Field(default=None, max_length=300)
+    verification_method: str | None = Field(default=None, max_length=60)
     confirm: str | None = None
 
 
@@ -280,9 +281,26 @@ def user_action(user_id: int, body: UserAction, request: Request, actor=WRITE):
     elif a == "reset_usage":
         db.execute("DELETE FROM usage_counters WHERE user_id = ?", (user_id,))
     elif a == "password_reset_link":
+        # Manual recovery (user lost access to their email). Staff must record how identity was verified; the
+        # action is audited, the account holder is alerted, and the link works once for 60 minutes.
+        methods = {"verified_phone_call", "video_call_with_id", "support_ticket_from_registered_email", "account_details_match", "other"}
+        if body.verification_method not in methods:
+            raise HTTPException(422, "Choose how you verified the account holder's identity")
+        if len((body.note or "").strip()) < 20:
+            raise HTTPException(422, "Describe the identity checks you performed (at least 20 characters)")
         tok = auth.issue_token(user_id, "reset_password", 60)
+        from ..services import security as sec
+        sec.event(user_id, "manual_recovery_issued", request, {"by": actor["id"], "method": body.verification_method})
+        sec.alert(u, "manual_recovery", request)
         result = {"link": str(request.base_url).rstrip("/") + f"/reset-password?token={tok}", "expires_minutes": 60,
-                  "note": "Share this link only with the account holder through a channel you trust. It works once."}
+                  "note": "Share this link only with the verified account holder through a channel you trust. It works once."}
+    elif a == "mark_compromised":
+        from ..services import security as sec
+        db.execute("UPDATE users SET must_reset_password = CASE WHEN password_hash IS NOT NULL THEN 1 ELSE 0 END, updated_at = ? WHERE id = ?",
+                   (db.now_iso(), user_id))
+        result = {"revoked": auth.revoke_user_sessions(user_id)}
+        sec.event(user_id, "compromise_confirmed_by_staff", request, {"by": actor["id"]})
+        sec.alert(u, "account_secured", request)
     elif a == "set_role":
         if actor["role"] != "owner":
             raise HTTPException(403, "Only the owner can change roles")
@@ -696,8 +714,8 @@ def security():
                                        "WHERE u.role IN ('owner','admin','support') AND s.revoked = 0 AND s.expires_at > ? ORDER BY s.last_seen_at DESC",
                                        (datetime.now(timezone.utc).isoformat(),)),
             "failed_logins_24h": db.query_one("SELECT COUNT(*) n FROM login_attempts WHERE success = 0 AND at >= datetime('now','-1 day')")["n"],
-            "policies": {"password_hashing": "scrypt (N=16384, r=8, p=1)", "session_idle_days": auth.SESSION_IDLE_DAYS,
-                         "session_absolute_days": auth.SESSION_ABSOLUTE_DAYS, "admin_2fa": "TOTP required", "admin_elevation_hours": auth.ELEVATION_HOURS,
+            "policies": {"password_hashing": f"scrypt (N={auth.SCRYPT_N}, r={auth.SCRYPT_R}, p={auth.SCRYPT_P})", "session_default_hours": auth.SESSION_DEFAULT_HOURS,
+                         "session_remember_days": auth.SESSION_REMEMBER_DAYS, "admin_2fa": "TOTP required", "admin_elevation_hours": auth.ELEVATION_HOURS,
                          "cookies": "HttpOnly, SameSite=Lax" + (", Secure" if settings.cookie_secure else "")}}
 
 

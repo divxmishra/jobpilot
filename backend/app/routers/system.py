@@ -6,7 +6,7 @@ import io
 import zipfile
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -272,9 +272,10 @@ def put_notifs(body: NotifSettings):
 
 
 @router.get("/data/export")
-def export():
-    """Everything belonging to the signed-in user: JSON records + their private files."""
-    u = uid()
+def export(request: Request):
+    """Everything belonging to the signed-in user: JSON records + their private files. Sensitive: needs a recent step-up."""
+    from .accounts import require_step_up
+    u = require_step_up(request)["id"]
     buf = io.BytesIO()
     tables = {"profile_versions": "user_id", "uploads": "user_id", "jobs": "user_id", "resumes": "user_id", "applications": "user_id",
               "contacts": "user_id", "outreach_drafts": "user_id", "companies": "user_id", "notifications": "user_id",

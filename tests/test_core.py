@@ -376,7 +376,7 @@ def test_registration_open_by_default_in_production_and_admin_can_close(fresh, m
     entitlements.save_system({"registration_open": None})  # legacy stored value no longer means "closed"
     assert fresh.get("/api/public/config").json()["registration_open"] is True
     entitlements.save_system({"registration_open": False})
-    r = fresh.post("/api/auth/register", json={"email": "x@example.com", "password": "abc-12345678", "name": "X", "accept_terms": True})
+    r = fresh.post("/api/auth/register", json={"email": "x@example.com", "password": "Abc-12345678!", "name": "X", "accept_terms": True})
     assert r.status_code == 403 and r.json()["code"] == "registration_closed"
 
 
@@ -388,6 +388,8 @@ def test_no_secrets_in_frontend():
 def test_discovery_with_no_sources_and_export(fresh):
     t = wait_task(fresh, fresh.post("/api/discovery/run").json()["id"])
     assert t["status"] == "succeeded" and t["result"]["sources"] == 0
+    assert fresh.get("/api/data/export").json()["code"] == "step_up_required"  # personal-data export is a sensitive action
+    assert fresh.post("/api/account/step-up/start", json={"password": "Owner-pass-12345!"}).status_code == 200
     z = fresh.get("/api/data/export")
     import zipfile
     names = zipfile.ZipFile(io.BytesIO(z.content)).namelist()

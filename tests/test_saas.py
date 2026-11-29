@@ -13,7 +13,7 @@ from helpers import FRESHER_RESUME, JD_SENIOR, add_job, experienced_text, setup_
 
 def owner_with_2fa(c):
     from app.services import auth
-    r = c.post("/api/auth/bootstrap-owner", json={"setup_secret": "dev", "email": "owner@example.com", "password": "owner-pass-12345", "name": "Owner"})
+    r = c.post("/api/auth/bootstrap-owner", json={"setup_secret": "dev", "email": "owner@example.com", "password": "Owner-pass-12345!", "name": "Owner"})
     assert r.status_code == 200, r.text
     sec = c.post("/api/auth/2fa/setup").json()["secret"]
     assert c.post("/api/auth/2fa/enable", json={"code": auth.totp_code(sec)}).status_code == 200
@@ -24,14 +24,14 @@ def owner_with_2fa(c):
 def test_register_login_logout_and_password_rules(client_factory):
     c = client_factory()
     assert c.post("/api/auth/register", json={"email": "a@example.com", "password": "short", "accept_terms": True}).status_code == 422
-    assert c.post("/api/auth/register", json={"email": "a@example.com", "password": "long-enough-1", "accept_terms": False}).status_code == 422
+    assert c.post("/api/auth/register", json={"email": "a@example.com", "password": "Long-enough-1!", "accept_terms": False}).status_code == 422
     register(c, "a@example.com")
     assert c.get("/api/dashboard").status_code == 200
-    assert c.post("/api/auth/register", json={"email": "A@EXAMPLE.com", "password": "long-enough-1", "name": "A", "accept_terms": True}).status_code == 409
+    assert c.post("/api/auth/register", json={"email": "A@EXAMPLE.com", "password": "Long-enough-1!", "confirm_password": "Long-enough-1!", "phone": "+447700900123", "name": "A", "accept_terms": True}).status_code == 409
     assert c.post("/api/auth/logout").status_code == 200
     assert c.get("/api/dashboard").status_code == 401
     assert c.post("/api/auth/login", json={"email": "a@example.com", "password": "wrong-pass-123"}).status_code == 401
-    assert c.post("/api/auth/login", json={"email": "a@example.com", "password": "test-pass-12345"}).status_code == 200
+    assert c.post("/api/auth/login", json={"email": "a@example.com", "password": "Test-pass-12345!"}).status_code == 200
     from app import db
     row = db.query_one("SELECT password_hash FROM users WHERE email = 'a@example.com'")
     assert row["password_hash"].startswith("scrypt$") and "test-pass" not in row["password_hash"]
@@ -43,7 +43,7 @@ def test_brute_force_lockout(client_factory):
     c.post("/api/auth/logout")
     codes = [c.post("/api/auth/login", json={"email": "b@example.com", "password": f"bad-{i}-xxxxx"}).status_code for i in range(10)]
     assert 429 in codes
-    assert c.post("/api/auth/login", json={"email": "b@example.com", "password": "test-pass-12345"}).status_code == 429
+    assert c.post("/api/auth/login", json={"email": "b@example.com", "password": "Test-pass-12345!"}).status_code == 429
 
 
 def test_session_expiry_and_revocation(client_factory):
@@ -58,12 +58,19 @@ def test_password_reset_via_admin_link(client_factory):
     o, u = client_factory(), client_factory()
     owner_with_2fa(o)
     user = register(u, "reset@example.com")
-    link = o.post(f"/api/admin/users/{user['id']}/action", json={"action": "password_reset_link"}).json()["result"]["link"]
+    # manual recovery requires recorded identity verification
+    assert o.post(f"/api/admin/users/{user['id']}/action", json={"action": "password_reset_link"}).status_code == 422
+    assert o.post(f"/api/admin/users/{user['id']}/action", json={"action": "password_reset_link", "verification_method": "video_call_with_id",
+                                                                "note": "short"}).status_code == 422
+    link = o.post(f"/api/admin/users/{user['id']}/action", json={"action": "password_reset_link", "verification_method": "video_call_with_id",
+                                                                "note": "Video call; photo ID matched account name and phone"}).json()["result"]["link"]
+    from app import db
+    assert db.query_one("SELECT COUNT(*) n FROM security_events WHERE user_id = ? AND type = 'manual_recovery_issued'", (user["id"],))["n"] == 1
     token = link.split("token=")[1]
-    assert u.post("/api/auth/reset-password", json={"token": token, "password": "brand-new-pass-1"}).status_code == 200
-    assert u.post("/api/auth/reset-password", json={"token": token, "password": "another-pass-12"}).status_code == 400  # single use
+    assert u.post("/api/auth/reset-password", json={"token": token, "password": "Brand-new-pass-1!"}).status_code == 200
+    assert u.post("/api/auth/reset-password", json={"token": token, "password": "Another-pass-12!"}).status_code == 400  # single use
     assert u.get("/api/dashboard").status_code == 401  # sessions revoked
-    assert u.post("/api/auth/login", json={"email": "reset@example.com", "password": "brand-new-pass-1"}).status_code == 200
+    assert u.post("/api/auth/login", json={"email": "reset@example.com", "password": "Brand-new-pass-1!"}).status_code == 200
 
 
 def test_forgot_password_without_email_service_is_honest(client_factory):
@@ -75,7 +82,7 @@ def test_forgot_password_without_email_service_is_honest(client_factory):
 def test_owner_bootstrap_once_and_no_self_promotion(client_factory):
     o, u = client_factory(), client_factory()
     owner_with_2fa(o)
-    assert o.post("/api/auth/bootstrap-owner", json={"setup_secret": "dev", "email": "x@example.com", "password": "owner-pass-12345"}).status_code == 409
+    assert o.post("/api/auth/bootstrap-owner", json={"setup_secret": "dev", "email": "x@example.com", "password": "Owner-pass-12345!"}).status_code == 409
     register(u, "plain@example.com")
     u.patch("/api/account", json={"name": "x", "role": "owner"})
     from app import db
@@ -86,7 +93,7 @@ def test_owner_bootstrap_once_and_no_self_promotion(client_factory):
 def test_admin_requires_staff_role_and_2fa(client_factory):
     from app.services import auth
     o, u = client_factory(), client_factory()
-    o.post("/api/auth/bootstrap-owner", json={"setup_secret": "dev", "email": "owner@example.com", "password": "owner-pass-12345"})
+    o.post("/api/auth/bootstrap-owner", json={"setup_secret": "dev", "email": "owner@example.com", "password": "Owner-pass-12345!"})
     register(u, "user@example.com")
     assert u.get("/api/admin/overview").status_code == 403
     assert u.get("/api/admin/users").status_code == 403
@@ -103,7 +110,7 @@ def test_support_role_is_read_only(client_factory):
     owner_with_2fa(o)
     sup = register(s, "support@example.com")
     assert o.post(f"/api/admin/users/{sup['id']}/action", json={"action": "set_role", "role": "support"}).status_code == 200
-    s.post("/api/auth/login", json={"email": "support@example.com", "password": "test-pass-12345"})
+    s.post("/api/auth/login", json={"email": "support@example.com", "password": "Test-pass-12345!"})
     sec = s.post("/api/auth/2fa/setup").json()["secret"]
     s.post("/api/auth/2fa/enable", json={"code": auth.totp_code(sec)})
     assert s.get("/api/admin/users").status_code == 200
@@ -417,7 +424,10 @@ def test_account_deletion_removes_data(client_factory):
     u = client_factory()
     user = register(u, "del@example.com")
     setup_profile(u, FRESHER_RESUME)
-    assert u.post("/api/account/delete", json={"confirm": "DELETE MY ACCOUNT", "password": "wrong-password1"}).status_code == 401
-    assert u.post("/api/account/delete", json={"confirm": "DELETE MY ACCOUNT", "password": "test-pass-12345"}).status_code == 200
+    r = u.post("/api/account/delete", json={"confirm": "DELETE MY ACCOUNT"})
+    assert r.status_code == 403 and r.json()["code"] == "step_up_required"
+    assert u.post("/api/account/step-up/start", json={"password": "wrong-password1"}).status_code == 401
+    assert u.post("/api/account/step-up/start", json={"password": "Test-pass-12345!"}).json()["verified"] is True  # no email configured
+    assert u.post("/api/account/delete", json={"confirm": "DELETE MY ACCOUNT"}).status_code == 200
     assert db.query_one("SELECT id FROM users WHERE id = ?", (user["id"],)) is None
     assert db.query_one("SELECT COUNT(*) n FROM profile_versions WHERE user_id = ?", (user["id"],))["n"] == 0
