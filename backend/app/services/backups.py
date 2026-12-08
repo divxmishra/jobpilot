@@ -30,7 +30,7 @@ import sqlite3
 import tarfile
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
 from xml.etree import ElementTree
@@ -280,6 +280,13 @@ def run_backup(trigger: str) -> dict:
         try:
             from .. import audit
             audit.log("failure", "backup_failed", f"Backup ({trigger}) failed: {e}", level="error")
+            # In-app alert for the people who can act on it (owner/admins), at most once per 6 hours.
+            last = db.get_setting("backup_failure_notified_at", None)
+            if not last or last < (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat():
+                for u in db.query("SELECT id FROM users WHERE role IN ('owner','admin') AND status = 'active'"):
+                    audit.notify_user("error", "Backup failed", "The latest data backup did not complete. Check Admin → Backups.",
+                                      link="/admin/backups", user_id=u["id"])
+                db.set_setting("backup_failure_notified_at", datetime.now(timezone.utc).isoformat())
         except Exception:
             pass
         return {"status": "failed", "id": bid, "error": str(e)[:400]}

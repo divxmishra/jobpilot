@@ -99,8 +99,11 @@ def setup_profile(c, text: str, *, verify_all: bool = True) -> dict:
     return r.json()["version"]
 
 
-def add_job(c, title, company, desc, location="Bengaluru, India", confirm_open=True) -> dict:
-    r = c.post("/api/jobs/manual", json={"title": title, "company": company, "location": location, "description": desc})
+def add_job(c, title, company, desc, location="Bengaluru, India", confirm_open=True, url=None) -> dict:
+    body = {"title": title, "company": company, "location": location, "description": desc}
+    if url:
+        body["url"] = url
+    r = c.post("/api/jobs/manual", json=body)
     assert r.status_code == 200, r.text
     job = r.json()["job"]
     if confirm_open and any(g["key"] == "posting_status" and g["result"] == "needs_verification" for g in job["eligibility"]["gates"]):

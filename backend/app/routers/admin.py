@@ -756,3 +756,70 @@ def backup_run(request: Request, actor=WRITE):
     r = backups.run_backup("manual")
     _log(request, "backup.manual", None, {"status": r.get("status")})
     return r
+
+
+# ---------------------------------------------------------------- MVP statistics (spec 19.1). Counts only: no private content.
+@router.get("/stats", dependencies=[READ])
+def stats(days: int = Query(30, ge=1, le=3650)):
+    now = datetime.now(timezone.utc)
+    since = (now - timedelta(days=days)).isoformat()
+    q1 = lambda sql, p=(): db.query_one(sql, p)["n"]  # noqa: E731
+
+    def active(d):
+        return q1("SELECT COUNT(DISTINCT user_id) n FROM activity_events WHERE at >= ?", ((now - timedelta(days=d)).isoformat(),))
+    users = {"total": q1("SELECT COUNT(*) n FROM users WHERE status != 'deleted'"),
+             "active_in_range": q1("SELECT COUNT(DISTINCT user_id) n FROM activity_events WHERE at >= ?", (since,)),
+             "new_in_range": q1("SELECT COUNT(*) n FROM users WHERE created_at >= ? AND status != 'deleted'", (since,)),
+             "dau": active(1), "wau": active(7), "mau": active(30),
+             "definition": "Active = signed-in user who did at least one recorded action (activity_events) in the period.",
+             "registrations": db.query("SELECT substr(created_at,1,10) day, COUNT(*) n FROM users WHERE created_at >= ? GROUP BY day ORDER BY day", (since,))}
+    runs = db.query("SELECT status, stats FROM discovery_runs WHERE started_at >= ?", (since,))
+    src_fail = 0
+    for r in runs:
+        src_fail += (db.jloads(r["stats"], {}) or {}).get("source_errors", 0) or 0
+    discovery = {"runs": len(runs), "succeeded": sum(1 for r in runs if r["status"] == "completed"),
+                 "failed": sum(1 for r in runs if r["status"] == "failed"), "source_failures": src_fail,
+                 "jobs_discovered": q1("SELECT COUNT(*) n FROM jobs WHERE created_at >= ?", (since,)),
+                 "jobs_verified": q1("SELECT COUNT(*) n FROM jobs WHERE created_at >= ? AND page_status = 'active'", (since,)),
+                 "pending_verification": q1("SELECT COUNT(*) n FROM jobs WHERE status IN ('needs_review','new')"),
+                 "rejected_ineligible": q1("SELECT COUNT(*) n FROM jobs WHERE status = 'not_eligible'")}
+
+    def to_status(s):
+        return q1("SELECT COUNT(DISTINCT application_id) n FROM application_history WHERE to_status = ? AND at >= ?", (s, since))
+    applications = {"tracked": q1("SELECT COUNT(*) n FROM applications"), "started": to_status("prepared"), "submitted": to_status("applied"),
+                    "interviews": to_status("interview"), "offers": to_status("offer"), "rejections": to_status("rejected")}
+    documents = {"uploaded": q1("SELECT COUNT(*) n FROM uploads WHERE created_at >= ?", (since,)),
+                 "tailored_generated": q1("SELECT COUNT(*) n FROM resumes WHERE created_at >= ?", (since,)),
+                 "awaiting_review": q1("SELECT COUNT(*) n FROM resumes WHERE status = 'draft'"),
+                 "processing_failures": q1("SELECT COUNT(*) n FROM audit_events WHERE action = 'resume_parse_failed' AND at >= ?", (since,))}
+    ai = {"by_provider": db.query("SELECT provider, SUM(CASE WHEN cached = 0 AND ok = 1 THEN 1 ELSE 0 END) ok_calls, "
+                                  "SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) failed_calls, SUM(cached) cached_calls, "
+                                  "SUM(input_tokens + output_tokens) tokens FROM ai_usage WHERE at >= ? GROUP BY provider", (since,)),
+          "requests": q1("SELECT COUNT(*) n FROM ai_usage WHERE cached = 0 AND at >= ?", (since,)),
+          "failed_requests": q1("SELECT COUNT(*) n FROM ai_usage WHERE ok = 0 AND at >= ?", (since,)),
+          "provider_fallbacks": q1("SELECT COUNT(*) n FROM ai_usage WHERE ok = 0 AND at >= ?", (since,)),
+          "deterministic_fallbacks": q1("SELECT COUNT(*) n FROM audit_events WHERE action = 'ai_error' AND at >= ?", (since,)),
+          "quota_note": "Provider quotas are not reported by the Gemini/Groq APIs; counts above are JobPilot's own records."}
+    db_file = settings.db_path if hasattr(settings, "db_path") else None
+    size = lambda p: sum(f.stat().st_size for f in p.rglob("*") if f.is_file()) if p.exists() else 0  # noqa: E731
+    bst = backups.status()
+    infra = {"database_bytes": db_file.stat().st_size if db_file and db_file.exists() else None,
+             "data_dir_bytes": size(settings.data_dir), "database": "ok",
+             "backup_configured": bst["s3_configured"], "backup_encrypted": bst["encryption_configured"],
+             "last_successful_backup": (bst.get("last_success") or {}).get("finished_at"),
+             "failed_backups": q1("SELECT COUNT(*) n FROM backups WHERE status = 'failed' AND started_at >= ?", (since,)),
+             "persistent_storage": settings.persistent_storage, "uptime_seconds": int(time.time() - STARTED)}
+    per_user = db.query("SELECT u.id, u.email, u.role, u.status, u.created_at, u.last_login_at, "
+                        "(SELECT COUNT(*) FROM activity_events e WHERE e.user_id = u.id AND e.at >= ?) actions, "
+                        "(SELECT COUNT(*) FROM jobs j WHERE j.user_id = u.id) jobs, "
+                        "(SELECT COUNT(*) FROM applications a WHERE a.user_id = u.id) applications, "
+                        "(SELECT COUNT(*) FROM discovery_runs d WHERE d.user_id = u.id AND d.started_at >= ?) discovery_runs "
+                        "FROM users u WHERE u.status != 'deleted' ORDER BY actions DESC LIMIT 200", (since, since))
+    usage = {"daily": db.query("SELECT substr(at,1,10) k, COUNT(DISTINCT user_id) users, COUNT(*) actions FROM activity_events WHERE at >= ? "
+                               "GROUP BY k ORDER BY k", (since,)),
+             "weekly": db.query("SELECT strftime('%Y-W%W', at) k, COUNT(DISTINCT user_id) users, COUNT(*) actions FROM activity_events "
+                                "WHERE at >= ? GROUP BY k ORDER BY k", (since,)),
+             "monthly": db.query("SELECT substr(at,1,7) k, COUNT(DISTINCT user_id) users, COUNT(*) actions FROM activity_events "
+                                 "WHERE at >= ? GROUP BY k ORDER BY k", (since,))}
+    return {"days": days, "users": users, "discovery": discovery, "applications": applications, "documents": documents, "ai": ai,
+            "infrastructure": infra, "usage": usage, "per_user": per_user}

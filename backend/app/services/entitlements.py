@@ -65,6 +65,7 @@ DEFAULT_PLANS = [
 
 DEFAULT_SYSTEM = {
     "maintenance_mode": False,
+    "enforce_plans": False,             # MVP: plan limits/paywalls off (code kept so they can be re-enabled later)
     "maintenance_message": "JobPilot is undergoing maintenance. Please check back shortly.",
     "registration_open": True,          # public sign-up by default; admins can close it (existing users can always sign in)
     "trial_days": 30,
@@ -75,7 +76,8 @@ DEFAULT_SYSTEM = {
     "global_ai_monthly_budget_inr": 300.0,
     "feature_flags": {"discovery": True, "outreach": True, "browser_prep": True, "ai": True, "demo": True,
                       "google_login": True, "career_roadmap": True, "support": True},
-    "discovery": {"max_jobs_per_run": 80, "enabled_source_types": ["greenhouse", "lever", "ashby", "remotive", "career_page"]},
+    "discovery": {"max_jobs_per_run": 80, "enabled_source_types": ["greenhouse", "lever", "ashby", "remotive", "career_page"],
+                  "registry": None},       # None = built-in list in services/sources.py; or a list of {name, ats, token}
     "backup": {"interval_hours": 6, "debounce_minutes": 5, "retention": 14},
     "support_email": "",
 }
@@ -393,6 +395,10 @@ def effective(user: dict | None = None) -> dict:
         ent = {k: None for k in LIMITS} | {k: True for k in FEATURES}
         return {"plan": {"code": "staff", "name": "Staff (unrestricted)"}, "source": "staff", "entitlements": ent,
                 "trial": trial_info(user_id), "subscription": None}
+    if not system().get("enforce_plans"):
+        ent = {k: None for k in LIMITS} | {k: True for k in FEATURES}
+        return {"plan": {"code": "mvp", "name": "Free (all features)"}, "source": "mvp", "entitlements": ent,
+                "trial": trial_info(user_id), "subscription": active_subscription(user_id)}
     sub = active_subscription(user_id)
     trial = trial_info(user_id)
     if sub:

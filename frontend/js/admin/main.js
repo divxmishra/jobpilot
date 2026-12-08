@@ -5,12 +5,12 @@ import { callout, errorState, loading, toast, withBusy } from "../ui/components.
 import { PAGES } from "./pages.js";
 
 const NAV = [
-  ["Platform", null], ["overview", "Overview", "dashboard"], ["users", "Users", "users"], ["activity", "User Activity", "activity"],
-  ["Business", null], ["subscriptions", "Subscriptions", "layers"], ["revenue", "Revenue", "rupee"], ["plans", "Plans & Pricing", "file"],
-  ["trials", "Trials", "clock"], ["limits", "Feature Limits", "filter"], ["analytics", "Analytics", "chart"],
-  ["Operations", null], ["health", "System Health", "checkCircle"], ["ai", "AI Usage & Costs", "target"], ["sources", "Job Sources", "globe"],
+  ["Platform", null], ["stats", "Statistics", "chart"], ["users", "Users", "users"], ["activity", "User Activity", "activity"],
+  ["Operations", null], ["health", "System Health", "checkCircle"], ["ai", "AI Usage", "sparkle"], ["sources", "Job Sources", "globe"],
   ["announcements", "Announcements", "bell"], ["support", "Support", "help"],
   ["Governance", null], ["audit", "Audit Logs", "shield"], ["security", "Security", "lock"], ["settings", "Settings", "settings"],
+  ["Plans (not enforced)", null], ["overview", "Business overview", "dashboard"], ["subscriptions", "Subscriptions", "layers"], ["revenue", "Revenue", "rupee"],
+  ["plans", "Plans & Pricing", "file"], ["trials", "Trials", "clock"], ["limits", "Feature Limits", "filter"], ["analytics", "Usage analytics", "chart"],
 ];
 const app = document.getElementById("app");
 const state = { session: null, token: 0 };
@@ -92,7 +92,7 @@ function renderNav(key) {
 async function route() {
   const token = ++state.token;
   const parts = location.pathname.replace(/\/+$/, "").split("/").slice(2);
-  const key = parts[0] || "overview";
+  const key = parts[0] || "stats";
   if (!shell) buildShell();
   renderNav(key);
   const pageFn = PAGES[key];

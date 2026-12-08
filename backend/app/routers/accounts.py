@@ -48,7 +48,25 @@ def health_min():
 
 @router.get("/api/health")
 def health():
-    return {"status": "ok"}
+    """Application + database + backup status (no secrets, no internal paths). This reports current state only:
+    it does not guarantee uptime or that data persists across deploys."""
+    out = {"status": "ok", "app": "ok"}
+    try:
+        db.query_one("SELECT 1 AS ok")
+        out["database"] = "ok"
+    except Exception:
+        out["database"] = "error"
+        out["status"] = "degraded"
+    try:
+        from ..services import backups
+        st = backups.status()
+        last = st.get("last_success") or {}
+        out["backup"] = {"configured": bool(st.get("s3_configured") or st.get("remote_configured")),
+                         "last_success_at": last.get("finished_at") or last.get("at"),
+                         "last_status": (st.get("recent") or [{}])[0].get("status")}
+    except Exception:
+        out["backup"] = {"configured": False, "last_success_at": None, "last_status": "unknown"}
+    return out
 
 
 @router.get("/api/public/config")
@@ -140,6 +158,8 @@ def session(request: Request):
         out["is_staff"] = u["role"] in auth.STAFF_ROLES
         out["elevated"] = auth.is_elevated(sess)
         out["usage"] = entitlements.usage_summary()
+        out["remember"] = bool((sess or {}).get("remember", 1))
+        out["onboarding_done"] = bool(u.get("onboarding_completed_at") or u.get("onboarding_skipped_at"))
     return out
 
 
@@ -675,6 +695,8 @@ class PasswordChange(BaseModel):
 @router.post("/api/account/password")
 def change_password(body: PasswordChange, request: Request):
     u = auth.get_user(uid())
+    if u.get("provisioned"):
+        return _err(409, "This login is managed in the server settings (Render environment). Change its password there.", "managed_account")
     if u["password_hash"]:
         wait = security.peek("pwchange", str(u["id"]), 5, 15)
         if wait:
@@ -707,6 +729,8 @@ class EmailChangeIn(BaseModel):
 @router.post("/api/account/email/start")
 def email_change_start(body: EmailChangeIn, request: Request):
     u = require_step_up(request)
+    if u.get("provisioned"):
+        return _err(409, "This login is managed in the server settings (Render environment). Change its email there.", "managed_account")
     if not emailer.configured():
         return _err(409, "Changing your email needs email delivery, which isn't configured on this server yet.", "email_unavailable")
     new = body.new_email.strip().lower()

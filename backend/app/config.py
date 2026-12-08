@@ -56,7 +56,7 @@ class Settings:
         self.cookie_secure = _bool("JOBPILOT_COOKIE_SECURE", self.env == "production")
         self.scheduler_enabled = _bool("JOBPILOT_SCHEDULER", True)
         self.discovery_hour = int(os.getenv("JOBPILOT_DISCOVERY_HOUR", "7"))
-        self.max_upload_mb = int(os.getenv("JOBPILOT_MAX_UPLOAD_MB", "8"))
+        self.max_upload_mb = int(os.getenv("JOBPILOT_MAX_UPLOAD_MB", "10"))  # spec 5: one file, max 10 MB
         self.http_timeout = float(os.getenv("JOBPILOT_HTTP_TIMEOUT", "20"))
         self.user_agent = os.getenv(
             "JOBPILOT_USER_AGENT",

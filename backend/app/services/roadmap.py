@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 from .. import db
 from ..context import uid
-from . import evaluation, profile_service as ps, skills as sk
+from . import evaluation, learning, profile_service as ps, skills as sk
 from .textutil import tokens
 
 MAX_JOBS = 50
@@ -120,7 +120,7 @@ def build(role: str | None = None, include_unlocks: bool = True) -> dict:
     profile = ps.active_profile()
     vp = ps.verified_view(profile) if profile else {}
     prefs = ps.get_preferences()
-    thr = float(prefs.get("match_threshold", 85))
+    thr = evaluation.MATCH_THRESHOLD
     target_roles = prefs.get("target_roles") or []
     target_toks = set()
     for r in target_roles:
@@ -179,6 +179,7 @@ def build(role: str | None = None, include_unlocks: bool = True) -> dict:
             "status": (progress.get(a["skill"].lower()) or {}).get("status", "not_started"),
             "effort_estimate": EFFORT.get(cat, "varies"),
             "project": PROJECTS.get(cat, "Use {s} in a small, real project and document what you built.").format(s=a["skill"]),
+            "resources": learning.resources_for(a["skill"]),
         })
     items.sort(key=lambda x: (-x["score"], -x["jobs_mentioning"], x["skill"]))
     n = len(items)

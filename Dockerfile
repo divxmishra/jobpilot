@@ -9,6 +9,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     JOBPILOT_DATA_DIR=/data \
     PORT=8000
 
+# Tesseract (self-hosted OCR for scanned PDFs / resume images; approved resolution 9). English data only (~25 MB).
+RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng     && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt

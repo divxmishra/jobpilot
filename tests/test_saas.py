@@ -124,7 +124,7 @@ def test_user_data_isolation(client_factory):
     register(a, "alice@example.com")
     register(b, "bob@example.com")
     setup_profile(a, experienced_text())
-    job = add_job(a, "Senior Backend Engineer", "Initech", JD_SENIOR)
+    job = add_job(a, "Senior Backend Engineer", "Initech", JD_SENIOR, url="https://careers.initech.example/jobs/1")
     from helpers import wait_task
     t = wait_task(a, a.post(f"/api/jobs/{job['id']}/resumes").json()["id"])
     rid = t["result"]["resume_id"]
@@ -139,7 +139,7 @@ def test_user_data_isolation(client_factory):
     assert b.get("/api/jobs?view=all").json()["total"] == 0
     assert b.get("/api/activity").json()["total"] == 0 or all(e["user_id"] != 1 for e in b.get("/api/activity").json()["items"])
     assert b.get("/api/applications").json()["items"] == []
-    assert b.get("/api/subscription").json()["current"]["source"] == "free"
+    assert b.get("/api/subscription").json()["current"]["source"] == "mvp"   # plan limits are off in the MVP
     upl = a.get("/api/profile").json()["uploads"][0]["id"]
     assert b.get(f"/api/profile/uploads/{upl}/download").status_code == 404
     assert b.get("/api/admin/users").status_code == 403
@@ -147,6 +147,8 @@ def test_user_data_isolation(client_factory):
 
 # ------------------------------------------------------------------ trials
 def test_trial_lifecycle(client_factory):
+    from app.services import entitlements as _ent
+    _ent.save_system({"enforce_plans": True})   # plan enforcement is off by default in the MVP; these tests cover the preserved code
     from app import db
     o, u = client_factory(), client_factory()
     owner_with_2fa(o)
@@ -180,6 +182,8 @@ def test_trial_duration_configurable_for_future_users(client_factory):
 
 # ------------------------------------------------------------------ plans, limits, overrides, grants
 def test_limits_enforced_and_overrides(client_factory):
+    from app.services import entitlements as _ent
+    _ent.save_system({"enforce_plans": True})   # plan enforcement is off by default in the MVP; these tests cover the preserved code
     o, u = client_factory(), client_factory()
     owner_with_2fa(o)
     user = register(u, "lim@example.com")  # Free plan (no trial yet)
@@ -195,6 +199,8 @@ def test_limits_enforced_and_overrides(client_factory):
 
 
 def test_grants_lifetime_and_revoke(client_factory):
+    from app.services import entitlements as _ent
+    _ent.save_system({"enforce_plans": True})   # plan enforcement is off by default in the MVP; these tests cover the preserved code
     o, u = client_factory(), client_factory()
     owner_with_2fa(o)
     user = register(u, "grant@example.com")
@@ -317,6 +323,8 @@ def test_career_roadmap_real_aggregation(fresh):
 
 
 def test_roadmap_plan_entitlement(client_factory):
+    from app.services import entitlements as _ent
+    _ent.save_system({"enforce_plans": True})   # plan enforcement is off by default in the MVP; these tests cover the preserved code
     o, u = client_factory(), client_factory()
     owner_with_2fa(o)
     user = register(u, "rm@example.com")
@@ -431,3 +439,12 @@ def test_account_deletion_removes_data(client_factory):
     assert u.post("/api/account/delete", json={"confirm": "DELETE MY ACCOUNT"}).status_code == 200
     assert db.query_one("SELECT id FROM users WHERE id = ?", (user["id"],)) is None
     assert db.query_one("SELECT COUNT(*) n FROM profile_versions WHERE user_id = ?", (user["id"],))["n"] == 0
+
+
+def test_mvp_has_no_plan_limits_or_paywalls(client_factory):
+    client = client_factory()
+    register(client, "mvp-user@example.com")
+    sub = client.get("/api/subscription").json()["current"]
+    assert sub["source"] == "mvp"
+    assert all(l["limit"] is None for l in sub.get("limits", [])) if "limits" in sub else True
+    assert client.get("/api/roadmap").status_code == 200

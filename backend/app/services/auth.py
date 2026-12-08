@@ -87,7 +87,8 @@ def password_problems(pw: str, email: str = "") -> list[str]:
 
 # ------------------------------------------------------------------ users
 PUBLIC_USER_FIELDS = ("id", "email", "name", "role", "status", "email_verified", "totp_enabled", "created_at", "last_login_at",
-                      "profile_completed_at", "analytics_opt_out", "phone", "phone_verified", "security_hold_until")
+                      "profile_completed_at", "analytics_opt_out", "phone", "phone_verified", "security_hold_until",
+                      "provisioned", "onboarding_skipped_at", "onboarding_completed_at")
 
 
 def public_user(u: dict | None) -> dict | None:
@@ -124,6 +125,69 @@ def create_user(email: str, password: str | None, name: str | None, *, role: str
         (email, (name or "").strip()[:120] or None, hash_password(password) if password else None, google_sub,
          1 if email_verified else 0, role, now, now))
     return get_user(uid)
+
+
+# ------------------------------------------------------------------ accounts provisioned from environment variables
+ENV_ACCOUNTS = (("OWNER_EMAIL", "OWNER_PASSWORD", "owner", "owner_env", "Owner"),
+                ("SHARED_EMAIL", "SHARED_PASSWORD", "user", "shared_env", "Shared access"))
+
+
+def provision_env_accounts() -> list[str]:
+    """Create/update the owner login and the optional shared (non-admin) login from Render environment variables.
+
+    - Credentials live only in the environment (never in code or the repository); values are never logged.
+    - Both accounts skip onboarding and open the Dashboard; a resume can be added later in Resume Studio.
+    - Changing a password in Render changes it here on the next start and signs out that account's sessions.
+    - An existing ordinary account is never taken over: the shared email must not belong to a self-registered user,
+      and the owner email is only used if no other owner exists.
+    Returns human-readable notes (no secrets) for the startup log.
+    """
+    notes = []
+    for e_key, p_key, role, tag, default_name in ENV_ACCOUNTS:
+        email, pw = (os.getenv(e_key) or "").strip().lower(), os.getenv(p_key) or ""
+        if not email and not pw:
+            continue
+        if not email or not pw:
+            notes.append(f"{e_key}/{p_key}: both must be set; skipped")
+            continue
+        if not EMAIL_RE.match(email):
+            notes.append(f"{e_key} is not a valid email; skipped")
+            continue
+        from . import security
+        probs = [p for p in security.password_problems(pw, check_breach=False)]
+        if probs:
+            notes.append(f"{p_key} does not meet the password policy ({'; '.join(probs)}); skipped")
+            continue
+        u = get_user_by_email(email)
+        now = db.now_iso()
+        if u is None:
+            if role == "owner" and owner_exists():
+                notes.append(f"{e_key}: another owner account already exists; skipped")
+                continue
+            u = create_user(email, pw, default_name, role=role, email_verified=True, policy_checked=True)
+            db.execute("UPDATE users SET provisioned = ?, onboarding_skipped_at = ?, updated_at = ? WHERE id = ?", (tag, now, now, u["id"]))
+            notes.append(f"{tag}: account created")
+            continue
+        if u.get("provisioned") != tag:
+            if role == "owner" and u["role"] == "owner":
+                pass  # the existing owner adopts env management
+            elif role == "owner" and not owner_exists() and u["role"] in ("user", "admin"):
+                pass  # no owner yet: promote this account
+            else:
+                notes.append(f"{e_key}: that email belongs to an existing account; not changed")
+                continue
+        fields = {"provisioned": tag, "role": role, "status": "active" if u["status"] in ("active", "suspended") and tag == "owner_env" else u["status"],
+                  "email_verified": 1, "onboarding_skipped_at": u.get("onboarding_skipped_at") or now, "must_reset_password": 0}
+        changed_pw = not verify_password(pw, u.get("password_hash"))
+        if changed_pw:
+            fields["password_hash"] = hash_password(pw)
+            fields["password_changed_at"] = now
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        db.execute(f"UPDATE users SET {sets}, updated_at = ? WHERE id = ?", (*fields.values(), now, u["id"]))
+        if changed_pw:
+            revoke_user_sessions(u["id"])
+            notes.append(f"{tag}: password updated from environment; existing sessions signed out")
+    return notes
 
 
 def owner_exists() -> bool:

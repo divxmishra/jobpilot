@@ -1,25 +1,14 @@
-// App bootstrap: session, public site, signed-in app shell (/app), router, header widgets.
+// App bootstrap: session, public site, signed-in app shell (/app), router, topbar widgets.
+// Sidebar has exactly five sections (spec Part 6). Older pages stay reachable contextually.
 import { h, icon, mount, clear, fmt, debounce } from "./ui/dom.js";
 import { get, post, setLimitHandler, setUnauthorizedHandler } from "./api.js";
-import { errorState, loading, toast } from "./ui/components.js";
+import { confirmDialog, errorState, loading, toast } from "./ui/components.js";
 
 const NAV = [
-  { group: "Workspace" },
   { path: "/app", label: "Dashboard", icon: "dashboard", exact: true },
-  { path: "/app/discover", label: "Discover Jobs", icon: "search" },
-  { path: "/app/saved", label: "Saved / Shortlisted", icon: "bookmark" },
   { path: "/app/resumes", label: "Resume Studio", icon: "file" },
   { path: "/app/applications", label: "Applications", icon: "briefcase" },
-  { path: "/app/contacts", label: "Contacts & Outreach", icon: "users" },
-  { path: "/app/approvals", label: "Approval Center", icon: "checkCircle", countKey: "approvals" },
-  { group: "Insights" },
-  { path: "/app/analytics", label: "Analytics", icon: "chart" },
-  { path: "/app/roadmap", label: "Career Roadmap", icon: "target" },
-  { path: "/app/activity", label: "Activity & Logs", icon: "activity" },
-  { group: "Account" },
-  { path: "/app/setup", label: "Profile", icon: "user" },
-  { path: "/app/subscription", label: "Plan & Usage", icon: "layers" },
-  { path: "/app/support", label: "Support", icon: "help" },
+  { path: "/app/profile", label: "Profile", icon: "user" },
   { path: "/app/settings", label: "Settings", icon: "settings" },
 ];
 
@@ -29,30 +18,30 @@ const PUBLIC_ROUTES = [
   { re: /^\/demo(\/.*)?$/, page: "public/demo" },
   { re: /^\/(privacy|terms)$/, page: "public/legal" },
 ];
+// Old section URLs now live inside the five sections (approved resolution 1).
+const LEGACY = {
+  "/app/discover": "/app", "/app/saved": "/app?view=shortlisted", "/app/approvals": "/app?view=documents",
+  "/app/analytics": "/app#analytics", "/app/roadmap": "/app/resumes#skills", "/app/subscription": "/app/settings",
+  "/app/usage": "/app/settings", "/app/account": "/app/settings#security",
+};
 const APP_ROUTES = [
   { re: /^\/app$/, page: "dashboard" },
-  { re: /^\/app\/setup$/, page: "setup" },
-  { re: /^\/app\/discover$/, page: "discover" },
-  { re: /^\/app\/saved$/, page: "saved" },
+  { re: /^\/app\/setup$/, page: "setup", onboarding: true },
   { re: /^\/app\/jobs\/(?<id>[\w-]+)$/, page: "job" },
   { re: /^\/app\/resumes$/, page: "resumes" },
   { re: /^\/app\/resumes\/(?<id>\d+)$/, page: "resume" },
   { re: /^\/app\/applications$/, page: "applications" },
+  { re: /^\/app\/profile$/, page: "profile" },
   { re: /^\/app\/contacts$/, page: "contacts" },
-  { re: /^\/app\/approvals$/, page: "approvals" },
-  { re: /^\/app\/analytics$/, page: "analytics" },
-  { re: /^\/app\/roadmap$/, page: "roadmap" },
   { re: /^\/app\/activity$/, page: "activity" },
-  { re: /^\/app\/settings$/, page: "settings" },
-  { re: /^\/app\/(subscription|usage)$/, page: "subscription" },
-  { re: /^\/app\/support$/, page: "support" },
-  { re: /^\/app\/account$/, page: "account" },
+  { re: /^\/app\/settings$/, page: "settings", onboarding: true },
+  { re: /^\/app\/support$/, page: "support", onboarding: true },
 ];
 
 const app = document.getElementById("app");
 export const state = { session: null, cleanup: null, counts: {}, navToken: 0, navigated: false };
 
-// ---------------------------------------------------------------- theme
+// ---------------------------------------------------------------- theme (Light / Dark / System, default System, persisted)
 export function getTheme() { try { return localStorage.getItem("jobpilot.theme") || "system"; } catch { return "system"; } }
 export function setTheme(t) {
   try { if (t === "system") localStorage.removeItem("jobpilot.theme"); else localStorage.setItem("jobpilot.theme", t); } catch { /* ignore */ }
@@ -86,7 +75,7 @@ document.addEventListener("click", (e) => {
   if (href.startsWith("/") && !href.startsWith("/api/") && !href.startsWith("/static/")) {
     e.preventDefault();
     const [p, hash] = href.split("#");
-    if (hash && (p || "/") === location.pathname) { history.pushState({}, "", href); scrollToHash(); return; }
+    if (hash && (p || "/") === location.pathname + location.search) { history.pushState({}, "", href); scrollToHash(); return; }
     navigate(href);
   }
 });
@@ -103,35 +92,80 @@ export async function refreshSession() {
   return state.session;
 }
 
+/** Where "Start" / the logo should take a signed-in user. */
+export function homeFor(session) {
+  if (!session?.authenticated) return "/login";
+  return session.onboarding_done ? "/app" : "/app/setup";
+}
+
+// ---------------------------------------------------------------- discovery (one run at a time; shared by topbar + dashboard)
+export const discovery = { task: null, listeners: new Set() };
+function emitDiscovery() { discovery.listeners.forEach((fn) => { try { fn(discovery.task); } catch { /* ignore */ } }); paintDiscoverBtn(); }
+export function onDiscovery(fn) { discovery.listeners.add(fn); return () => discovery.listeners.delete(fn); }
+export async function startDiscovery() {
+  if (discovery.task && ["queued", "running"].includes(discovery.task.status)) return discovery.task;
+  try {
+    const t = await post("/api/discovery/run");
+    discovery.task = t; emitDiscovery(); pollDiscovery(t.id);
+    return t;
+  } catch (e) { toast(e.message, "error"); return null; }
+}
+export function watchDiscovery(task) { if (!task) return; discovery.task = task; emitDiscovery(); pollDiscovery(task.id); }
+let discPoll = null;
+function pollDiscovery(id) {
+  clearTimeout(discPoll);
+  const tick = async () => {
+    try {
+      const t = await get(`/api/tasks/${id}`);
+      discovery.task = t; emitDiscovery();
+      if (["queued", "running"].includes(t.status)) { discPoll = setTimeout(tick, 1500); return; }
+      refreshCounts();
+      if (t.status === "succeeded") toast("Discovery finished.", "success");
+      else if (t.status === "failed") toast("Discovery failed. Your existing results were kept.", "error");
+    } catch { discPoll = setTimeout(tick, 4000); }
+  };
+  discPoll = setTimeout(tick, 1000);
+}
+
 // ---------------------------------------------------------------- app shell
-let shell, contentEl, navEl, statusEl, bellBtn, planEl, bannerEl;
+let shell, contentEl, navEl, bellBtn, bannerEl, discoverBtn;
 
 function buildShell() {
-  const collapsed = (() => { try { return localStorage.getItem("jobpilot.sidebar") === "collapsed"; } catch { return false; } })();
   navEl = h("nav", { class: "nav", "aria-label": "Main navigation" });
-  const collapseBtn = h("button", { class: "btn btn-ghost desktop-only", style: { width: "100%", justifyContent: "flex-start", gap: "12px" },
-    "aria-label": "Collapse or expand sidebar", onclick: () => {
-      shell.classList.toggle("collapsed");
-      try { localStorage.setItem("jobpilot.sidebar", shell.classList.contains("collapsed") ? "collapsed" : "open"); } catch { /* ignore */ }
-    } }, icon("sidebar", 18), h("span", { class: "sidebar-foot-label" }, "Collapse sidebar"));
   const sidebar = h("aside", { class: "sidebar", id: "sidebar" },
     h("a", { class: "brand", href: "/app", "aria-label": "JobPilot dashboard" }, h("span", { class: "brand-mark" }, icon("check", 16)), h("span", { class: "brand-name" }, "JobPilot")),
-    navEl, h("div", { class: "sidebar-foot" }, collapseBtn));
-  statusEl = h("span", { class: "status-pill", role: "status", "aria-live": "polite" }, h("span", { class: "dot" }), "Ready");
-  planEl = h("a", { class: "badge b-accent desktop-only", href: "/app/subscription", style: { textDecoration: "none" } });
+    navEl,
+    h("div", { class: "sidebar-foot" }, h("div", { class: "side-user" }, h("div", { class: "avatar" }, initials(state.session?.user?.name || state.session?.user?.email)),
+      h("div", { class: "side-user-text" }, h("div", { class: "small strong truncate" }, state.session?.user?.name || "Your account"),
+        h("div", { class: "xs truncate side-muted" }, state.session?.user?.email || "")))));
+  discoverBtn = h("button", { class: "btn btn-primary btn-sm topbar-btn", "aria-label": "Run Discovery", onclick: () => startDiscovery() }, icon("search", 16), h("span", { class: "btn-label" }, "Run Discovery"));
   const header = h("header", { class: "header" },
     h("button", { class: "btn btn-ghost btn-icon mobile-only", "aria-label": "Open navigation", "aria-controls": "sidebar", onclick: () => toggleMobileNav(true) }, icon("menu")),
-    searchBox(), statusEl, planEl,
-    h("div", { class: "header-actions" }, notificationsButton(), themeButton(), profileMenu()));
+    searchBox(),
+    h("div", { class: "header-actions" },
+      h("button", { class: "btn btn-sm topbar-btn", "aria-label": "Paste Job URL", onclick: async () => { const { pasteJobUrl } = await import("./pages/paste.js"); pasteJobUrl(); } },
+        icon("link", 16), h("span", { class: "btn-label" }, "Paste Job URL")),
+      discoverBtn, notificationsButton(), profileMenu()));
   contentEl = h("main", { class: "content", id: "main", tabindex: "-1" });
   bannerEl = h("div", { id: "global-banner" });
-  shell = h("div", { class: `shell ${collapsed ? "collapsed" : ""}` }, sidebar, h("div", { class: "main-col" }, bannerEl, header, contentEl));
+  shell = h("div", { class: "shell" }, sidebar, h("div", { class: "main-col" }, bannerEl, header, contentEl));
   mount(app, shell);
   window.addEventListener("offline", () => mount(bannerEl, h("div", { class: "banner warn", role: "alert" }, icon("globe", 16), "You are offline. Changes can't be saved until the connection returns.")));
   window.addEventListener("online", () => paintBanners());
   renderNav();
-  paintPlan();
   paintBanners();
+  get("/api/discovery/runs").then((r) => { if (r.running) watchDiscovery(r.running); }).catch(() => {});
+}
+
+function initials(s) { return (s || "?").split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((x) => x[0].toUpperCase()).join(""); }
+
+function paintDiscoverBtn() {
+  if (!discoverBtn) return;
+  const running = discovery.task && ["queued", "running"].includes(discovery.task.status);
+  discoverBtn.disabled = !!running;
+  discoverBtn.setAttribute("aria-busy", running ? "true" : "false");
+  discoverBtn.querySelector(".btn-label").textContent = running ? "Discovery running…" : "Run Discovery";
+  discoverBtn.setAttribute("aria-label", running ? "Discovery running" : "Run Discovery");
 }
 
 async function paintBanners() {
@@ -144,22 +178,11 @@ async function paintBanners() {
   } catch { /* banners are best-effort */ }
   const u = state.session?.user;
   if (u && !u.email_verified && state.session.config?.email_enabled && !sessionStorage.getItem("jp-verify-dismissed")) {
-    const bar = h("div", { class: "banner subtle", role: "status" }, icon("mail", 16), h("span", null, `Please verify your email (${u.email}). It isn't required to use JobPilot, but it protects your account.`),
+    const bar = h("div", { class: "banner subtle", role: "status" }, icon("mail", 16), h("span", null, `Verify your email (${u.email}) to protect your account.`),
       h("button", { class: "btn btn-sm", onclick: async () => { const { verifyEmailDialog } = await import("./pages/account.js"); verifyEmailDialog(() => { bar.remove(); refreshSession(); }); } }, "Verify now"),
       h("button", { class: "btn btn-ghost btn-icon btn-sm", "aria-label": "Dismiss for now", onclick: () => { sessionStorage.setItem("jp-verify-dismissed", "1"); bar.remove(); } }, icon("x", 14)));
     bannerEl.append(bar);
   }
-}
-
-function paintPlan() {
-  if (!planEl) return;
-  const usage = state.session?.usage;
-  if (!usage) { planEl.hidden = true; return; }
-  planEl.hidden = false;
-  const t = usage.trial;
-  clear(planEl);
-  if (usage.source === "trial" && t) planEl.append(icon("clock", 12), `${usage.plan.name} trial · ${t.days_remaining} day(s) left`);
-  else planEl.append(icon("layers", 12), `${usage.plan.name} plan`);
 }
 
 function toggleMobileNav(open) {
@@ -174,21 +197,21 @@ function renderNav() {
   clear(navEl);
   const path = location.pathname;
   for (const item of NAV) {
-    if (item.group) { navEl.append(h("div", { class: "nav-group" }, item.group)); continue; }
-    const active = item.exact ? path === item.path : (path.startsWith(item.path) || (item.path === "/app/discover" && path.startsWith("/app/jobs/")));
-    const count = item.countKey ? state.counts[item.countKey] : 0;
+    const active = item.exact ? (path === item.path || path.startsWith("/app/jobs/")) : path.startsWith(item.path)
+      || (item.path === "/app/settings" && ["/app/activity", "/app/support"].includes(path))
+      || (item.path === "/app/applications" && path === "/app/contacts");
     navEl.append(h("a", { href: item.path, "aria-current": active ? "page" : null, title: item.label, onclick: () => toggleMobileNav(false) },
-      icon(item.icon, 18), h("span", { class: "nav-label" }, item.label), count ? h("span", { class: "count", "aria-label": `${count} pending` }, count) : null));
+      icon(item.icon, 18), h("span", { class: "nav-label" }, item.label)));
   }
   if (state.session?.is_staff) {
-    navEl.append(h("div", { class: "nav-group" }, "Staff"), h("a", { href: "/admin", title: "Admin panel" }, icon("shield", 18), h("span", { class: "nav-label" }, "Admin panel")));
+    navEl.append(h("div", { class: "nav-sep" }), h("a", { href: "/admin", title: "Admin panel", class: "nav-admin" }, icon("shield", 18), h("span", { class: "nav-label" }, "Admin panel")));
   }
 }
 
 function searchBox() {
-  const input = h("input", { type: "search", placeholder: "Search jobs, applications, contacts…", "aria-label": "Global search", autocomplete: "off" });
+  const input = h("input", { type: "search", placeholder: "Search jobs and applications…", "aria-label": "Search", autocomplete: "off" });
   const results = h("div", { class: "search-results", hidden: true, role: "listbox" });
-  const wrap = h("div", { class: "search" }, icon("search", 16), input, results);
+  const wrap = h("div", { class: "search desktop-only" }, icon("search", 16), input, results);
   const run = debounce(async () => {
     const q = input.value.trim();
     if (q.length < 2) { results.hidden = true; return; }
@@ -217,7 +240,6 @@ function searchBox() {
   });
   results.addEventListener("click", () => { results.hidden = true; input.value = ""; });
   document.addEventListener("click", (e) => { if (!wrap.contains(e.target)) results.hidden = true; });
-  document.addEventListener("keydown", (e) => { if (e.key === "/" && shell && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) { e.preventDefault(); input.focus(); } });
   return wrap;
 }
 
@@ -244,34 +266,44 @@ function notificationsButton() {
   return popoverButton(bellBtn, async (close) => {
     try {
       const r = await get("/api/notifications");
-      const list = h("div", { class: "list" }, r.items.length ? r.items.map((n) => h(n.link ? "a" : "div", { class: `notif ${n.read ? "" : "unread"}`, href: n.link || null, onclick: close },
-        h("div", { class: "row", style: { gap: "6px" } }, icon(n.level === "error" || n.level === "warning" ? "alert" : "info", 14), h("strong", { class: "small" }, n.title)),
-        h("div", { class: "xs muted" }, fmt.dateTime(n.at)))) : h("div", { class: "empty", style: { padding: "24px" } }, h("p", null, "No notifications yet.")));
-      if (r.unread) { post("/api/notifications/read").then(refreshCounts).catch(() => {}); }
-      return h("div", null, h("div", { class: "card-head" }, h("h3", null, "Notifications"), h("a", { href: "/app/activity", class: "small", onclick: close }, "Activity & Logs")), list);
+      const markOne = async (n, row) => { if (n.read) return; await post("/api/notifications/read", { id: n.id }).catch(() => {}); row.classList.remove("unread"); n.read = 1; refreshCounts(); };
+      const list = h("div", { class: "list notif-list" }, r.items.length ? r.items.slice(0, 20).map((n) => {
+        const row = h("div", { class: `notif ${n.read ? "" : "unread"}` },
+          h(n.link ? "a" : "div", { class: "notif-main", href: n.link || null, onclick: () => { markOne(n, row); close(); } },
+            h("div", { class: "row", style: { gap: "6px" } }, icon(n.level === "error" || n.level === "warning" ? "alert" : "info", 14), h("strong", { class: "small" }, n.title)),
+            n.body ? h("div", { class: "xs text-2" }, n.body) : null,
+            h("div", { class: "xs muted" }, fmt.dateTime(n.at))),
+          n.read ? null : h("button", { class: "btn btn-ghost btn-icon btn-sm", "aria-label": "Mark as read", title: "Mark as read", onclick: (e) => { e.stopPropagation(); markOne(n, row); e.currentTarget.remove(); } }, icon("check", 14)));
+        return row;
+      }) : h("div", { class: "empty", style: { padding: "24px" } }, h("p", null, "You're all caught up.")));
+      const all = r.unread ? h("button", { class: "btn btn-ghost btn-sm", onclick: async () => { await post("/api/notifications/read"); refreshCounts(); close(); } }, "Mark all as read") : null;
+      return h("div", null, h("div", { class: "card-head" }, h("h3", null, "Notifications"), all), list);
     } catch (e) { return errorState(e); }
   });
 }
 
 function profileMenu() {
-  const btn = h("button", { class: "btn btn-ghost btn-icon", "aria-label": "Account menu" }, icon("user"));
+  const u = state.session?.user || {};
+  const btn = h("button", { class: "btn btn-ghost btn-icon avatar-btn", "aria-label": "Account menu" }, h("span", { class: "avatar sm" }, initials(u.name || u.email)));
   return popoverButton(btn, (close) => h("div", { class: "menu" },
-    h("div", { class: "small", style: { padding: "8px 10px" } }, h("strong", null, state.session?.user?.name || "Your account"), h("div", { class: "xs muted" }, state.session?.user?.email)),
-    h("a", { href: "/app/account", onclick: close }, icon("user", 16), "Account & privacy"),
-    h("a", { href: "/app/subscription", onclick: close }, icon("layers", 16), "Plan & usage"),
-    h("a", { href: "/app/setup", onclick: close }, icon("file", 16), "Profile & master resume"),
+    h("div", { class: "small", style: { padding: "8px 10px" } }, h("strong", null, u.name || "Your account"), h("div", { class: "xs muted" }, u.email)),
+    h("a", { href: "/app/profile", onclick: close }, icon("user", 16), "Profile"),
     h("a", { href: "/app/settings", onclick: close }, icon("settings", 16), "Settings"),
     state.session?.is_staff ? h("a", { href: "/admin" }, icon("shield", 16), "Admin panel") : null,
-    h("button", { onclick: async () => { await post("/api/auth/logout"); location.href = "/"; } }, icon("logout", 16), "Sign out")));
+    h("button", { onclick: async () => { close(); await logout(); } }, icon("logout", 16), "Sign out")));
+}
+
+export async function logout({ ask = true } = {}) {
+  if (ask && !(await confirmDialog({ title: "Sign out?", message: "You'll need to sign in again to use JobPilot on this device.", confirmLabel: "Sign out" }))) return;
+  await post("/api/auth/logout").catch(() => {});
+  location.href = "/login";
 }
 
 // ---------------------------------------------------------------- header polling & tasks
 export async function refreshCounts() {
   if (!shell) return;
   try {
-    const [a, n] = await Promise.all([get("/api/approvals"), get("/api/notifications")]);
-    state.counts.approvals = a.items.length;
-    renderNav();
+    const n = await get("/api/notifications");
     const dot = bellBtn.querySelector(".badge-dot");
     if (n.unread && !dot) bellBtn.append(h("span", { class: "badge-dot", "aria-label": `${n.unread} unread` }, n.unread > 9 ? "9+" : n.unread));
     else if (dot && !n.unread) dot.remove();
@@ -282,30 +314,39 @@ export async function refreshCounts() {
 const activeTasks = new Map();
 export function trackTask(id, label) {
   activeTasks.set(id, label);
-  paintStatus();
   const poll = async () => {
     try {
       const t = await get(`/api/tasks/${id}`);
-      if (["queued", "running"].includes(t.status)) { activeTasks.set(id, t.message || label); paintStatus(); setTimeout(poll, 1500); return; }
-      activeTasks.delete(id); paintStatus(); refreshCounts();
-    } catch { activeTasks.delete(id); paintStatus(); }
+      if (["queued", "running"].includes(t.status)) { activeTasks.set(id, t.message || label); setTimeout(poll, 1500); return; }
+      activeTasks.delete(id); refreshCounts();
+    } catch { activeTasks.delete(id); }
   };
   setTimeout(poll, 1200);
 }
-function paintStatus() {
-  if (!statusEl) return;
-  statusEl.classList.toggle("running", activeTasks.size > 0);
-  statusEl.lastChild.textContent = activeTasks.size ? [...activeTasks.values()][0] + (activeTasks.size > 1 ? ` (+${activeTasks.size - 1})` : "") : "Ready";
+
+// ---------------------------------------------------------------- inactivity timeout (sessions without "Remember me")
+const IDLE_MINUTES = 60;
+let idleTimer = null;
+function armIdle() {
+  clearTimeout(idleTimer);
+  if (!state.session?.authenticated || state.session.remember) return;
+  idleTimer = setTimeout(async () => {
+    sessionStorage.setItem("jp-login-notice", `You were signed out after ${IDLE_MINUTES} minutes of inactivity. Your saved work is kept.`);
+    await post("/api/auth/logout").catch(() => {});
+    location.href = "/login";
+  }, IDLE_MINUTES * 60 * 1000);
 }
+["click", "keydown", "scroll", "pointermove"].forEach((ev) => window.addEventListener(ev, debounce(armIdle, 1000), { passive: true }));
 
 // ---------------------------------------------------------------- router
-export function setTitle(t) { document.title = t ? `${t} · JobPilot` : "JobPilot — truthful job search"; }
+export function setTitle(t) { document.title = t ? `${t} · JobPilot` : "JobPilot — Apply where you actually fit"; }
 
 async function route() {
   if (!state.session) return;
   const token = ++state.navToken;
   state.cleanup?.(); state.cleanup = null;
   const path = location.pathname.replace(/\/+$/, "") || "/";
+  if (LEGACY[path]) { navigate(LEGACY[path] + (location.search && !LEGACY[path].includes("?") ? location.search : ""), { replace: true }); return; }
   const isApp = path === "/app" || path.startsWith("/app/");
   if (isApp && !state.session.authenticated) {
     navigate(`/login?next=${encodeURIComponent(location.pathname + location.search)}`, { replace: true });
@@ -313,14 +354,18 @@ async function route() {
   }
   const table = isApp ? APP_ROUTES : PUBLIC_ROUTES;
   const match = table.map((r) => ({ r, m: path.match(r.re) })).find((x) => x.m);
+  if (isApp && match && !match.r.onboarding && !state.session.onboarding_done) {
+    navigate("/app/setup", { replace: true });   // resume the unfinished onboarding step
+    return;
+  }
   let root;
   if (isApp) {
     if (!shell) { buildShell(); refreshCounts(); }
-    renderNav(); paintPlan();
+    renderNav();
     root = contentEl;
     mount(root, loading(4));
   } else {
-    shell = null; contentEl = null; navEl = null; planEl = null; bannerEl = null;
+    shell = null; contentEl = null; navEl = null; bannerEl = null; discoverBtn = null;
     root = app;
   }
   if (!match) {
@@ -349,17 +394,12 @@ async function route() {
 // ---------------------------------------------------------------- boot
 setUnauthorizedHandler(async () => {
   await refreshSession().catch(() => {});
-  if (location.pathname.startsWith("/app")) navigate(`/login?next=${encodeURIComponent(location.pathname)}`, { replace: true });
+  if (location.pathname.startsWith("/app") && !state.session?.authenticated) {
+    sessionStorage.setItem("jp-login-notice", "Your session expired. Please sign in again — your saved work is kept.");
+    navigate(`/login?next=${encodeURIComponent(location.pathname + location.search)}`, { replace: true });
+  }
 });
-setLimitHandler((data) => {
-  const msg = data?.detail || "This isn't included in your current plan.";
-  const host = document.getElementById("toasts");
-  const t = h("div", { class: "toast warning", role: "alert" }, icon("layers", 18),
-    h("div", { class: "grow" }, h("div", null, msg), h("a", { href: "/app/subscription", class: "btn btn-sm btn-accent mt-2", onclick: () => t.remove() }, "See plans & usage")),
-    h("button", { class: "btn btn-ghost btn-icon btn-sm", "aria-label": "Dismiss", onclick: () => t.remove() }, icon("x", 14)));
-  host.append(t);
-  setTimeout(() => t.remove(), 12000);
-});
+setLimitHandler((data) => { toast(data?.detail || "This action isn't available right now.", "warning"); });
 
 (async function boot() {
   try {
@@ -369,10 +409,11 @@ setLimitHandler((data) => {
     return;
   }
   route();
+  armIdle();
   setInterval(async () => {
     if (shell && document.visibilityState === "visible") {
       refreshCounts();
-      try { await refreshSession(); paintPlan(); } catch { /* ignore */ }
+      try { await refreshSession(); } catch { /* ignore */ }
     }
   }, 60000);
 })();

@@ -81,6 +81,7 @@ export async function render(ctx) {
       if (!pw.input.value) { pw.setError("Enter your password."); bad = true; }
       if (!bad) submit(); } },
     ...authHead("Welcome back", "Sign in to continue your job search."),
+    (() => { const n = sessionStorage.getItem("jp-login-notice"); if (!n) return null; sessionStorage.removeItem("jp-login-notice"); return callout("info", n); })(),
     ctx.query.get("error") ? callout("danger", ERRORS[ctx.query.get("error")] || "Sign-in failed. Please try again.") : null,
     ctx.query.get("reset") === "1" ? callout("success", "Password updated and all devices signed out. Sign in with your new password.") : null,
     ctx.query.get("email_changed") === "1" ? callout("success", "Email address updated. Sign in with your new address.") : null,

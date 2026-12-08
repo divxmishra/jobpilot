@@ -33,9 +33,10 @@ DEFAULT_PREFERENCES = {
     "excluded_keywords": [],
     "work_authorization_countries": [],
     "exclusions": {"fees": True, "unpaid": True, "commission_only": True, "suspicious_data": True, "unverifiable": True},
-    "match_threshold": 85,
-    "near_match_margin": 10,
-    "max_job_age_days": 45,
+    "match_threshold": 65,              # fixed product rule (evaluation.MATCH_THRESHOLD); kept for display only
+    "max_job_age_days": 7,              # fixed: verified recent = posted within 7 days
+    "fresher": None,                    # None = not set yet (auto-detected from the resume in onboarding), True/False = user-confirmed
+    "role_priorities": {},              # {target role: 1 (highest) .. n}; ordering only, never affects scores or eligibility
     "allow_follow_up": True,
     # India-specific: notice period & CTC (LPA = lakh rupees per annum)
     "notice_period": None,              # immediate | 15 | 30 | 60 | 90 | negotiable | None (not set)
@@ -53,7 +54,7 @@ def _safe_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._\-]", "_", base)[:80]
 
 
-def save_upload(kind: str, filename: str, data: bytes, mime: str | None) -> dict:
+def save_upload(kind: str, filename: str, data: bytes, mime: str | None, *, extract: bool = True) -> dict:
     sha = hashlib.sha256(data).hexdigest()
     existing = db.query_one("SELECT * FROM uploads WHERE sha256 = ? AND kind = ? AND user_id = ?", (sha, kind, uid()))
     if existing:
@@ -66,7 +67,7 @@ def save_upload(kind: str, filename: str, data: bytes, mime: str | None) -> dict
         except OSError:
             pass
     text = None
-    if kind == "master_resume":
+    if kind == "master_resume" and extract:
         text = resume_parser.extract_text(filename, data)
     upload_row_id = db.execute(
         "INSERT INTO uploads(kind, filename, stored_path, mime, size, sha256, extracted_text, created_at, user_id) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -356,6 +357,7 @@ def get_preferences() -> dict:
     prefs = copy.deepcopy(DEFAULT_PREFERENCES)
     stored = db.get_user_setting("preferences", {}) or {}
     prefs.update({k: v for k, v in stored.items() if k in DEFAULT_PREFERENCES})
+    prefs["match_threshold"], prefs["max_job_age_days"] = 65, 7   # fixed rules, whatever was stored before
     ex = copy.deepcopy(DEFAULT_PREFERENCES["exclusions"])
     ex.update(stored.get("exclusions", {}) or {})
     prefs["exclusions"] = ex
@@ -393,22 +395,23 @@ def save_preferences(new: dict) -> dict:
     for k in ("willing_to_relocate", "allow_follow_up"):
         if k in new:
             cur[k] = bool(new[k])
-    if "match_threshold" in new:
-        try:
-            t = float(new["match_threshold"])
-            if not 50 <= t <= 100:
-                errors.append("Match threshold must be between 50 and 100")
-            cur["match_threshold"] = t
-        except (TypeError, ValueError):
-            errors.append("Match threshold must be a number")
-    for k, lo, hi in (("near_match_margin", 0, 30), ("max_job_age_days", 1, 365)):
-        if k in new:
+    # match_threshold / max_job_age_days are fixed product rules and are ignored if sent.
+    cur["match_threshold"], cur["max_job_age_days"] = 65, 7
+    if "fresher" in new:
+        cur["fresher"] = None if new["fresher"] is None else bool(new["fresher"])
+    if "role_priorities" in new:
+        rp = new["role_priorities"] or {}
+        if not isinstance(rp, dict):
+            errors.append("Role priorities must map a role to a number")
+        else:
             try:
-                cur[k] = int(new[k])
-                if not lo <= cur[k] <= hi:
-                    errors.append(f"{k.replace('_', ' ')} must be between {lo} and {hi}")
+                cur["role_priorities"] = {str(k).strip()[:120]: int(v) for k, v in rp.items() if str(k).strip() and 1 <= int(v) <= 50}
             except (TypeError, ValueError):
-                errors.append(f"{k.replace('_', ' ')} must be a whole number")
+                errors.append("Role priorities must be whole numbers")
+    if "seniority" in new and not set(cur["seniority"]) <= {"intern", "entry", "junior", "mid", "senior"}:
+        errors.append("Seniority must be intern, entry, junior, mid or senior")
+    if "employment_types" in new and not set(cur["employment_types"]) <= {"full-time", "internship", "contract", "part-time"}:
+        errors.append("Employment types must be full-time, internship, contract or part-time")
     if "notice_period" in new:
         v = new["notice_period"]
         v = None if v in (None, "") else str(v).lower()
@@ -446,11 +449,24 @@ def save_preferences(new: dict) -> dict:
     old = get_preferences()
     db.set_user_setting("preferences", cur)
     write_profile_yml()
-    if old.get("match_threshold") != cur["match_threshold"]:
-        audit.log("settings", "threshold_changed",
-                  f"User changed match threshold from {old.get('match_threshold')}% to {cur['match_threshold']}%")
+    if _matching_changed(old, cur) and db.query_one("SELECT 1 FROM jobs WHERE user_id = ? LIMIT 1", (uid(),)):
+        mark_scores_outdated()
     audit.log("settings", "preferences_saved", "Preferences updated by user", details={k: cur[k] for k in cur if k != "exclusions"})
     return cur
+
+
+MATCH_KEYS = ("target_roles", "locations", "work_modes", "employment_types", "seniority", "fresher", "excluded_companies",
+              "excluded_keywords", "work_authorization_countries", "exclusions")
+
+
+def _matching_changed(old: dict, cur: dict) -> bool:
+    return any(old.get(k) != cur.get(k) for k in MATCH_KEYS)
+
+
+def mark_scores_outdated() -> None:
+    """Profile/criteria changed: flag existing scores as possibly outdated. They are recalculated on the next
+    manual or scheduled discovery run (no immediate AI/API calls)."""
+    db.set_user_setting("scores_outdated_since", db.now_iso())
 
 
 def write_profile_yml() -> None:
@@ -533,3 +549,54 @@ def import_portals_yml() -> int:
                          (v["name"], v["ats"], v["token"], v["careers_url"], v["enabled"], v["notes"], db.now_iso(), uid()))
     audit.log("settings", "portals_imported", f"Imported {len(validated)} companies from portals.yml")
     return len(validated)
+
+
+# ------------------------------------------------------------------ resume replacement comparison (spec 11.2)
+_KEYS = {
+    "skills": lambda x: (x.get("name") or "").strip().lower(),
+    "experience": lambda x: f"{(x.get('company') or '').strip().lower()}|{(x.get('title') or '').strip().lower()}",
+    "education": lambda x: f"{(x.get('institution') or '').strip().lower()}|{(x.get('degree') or '').strip().lower()}",
+    "projects": lambda x: (x.get("name") or "").strip().lower(),
+    "links": lambda x: (x.get("url") or "").strip().lower().rstrip("/"),
+}
+_LABEL = {
+    "skills": lambda x: x.get("name"),
+    "experience": lambda x: " at ".join(p for p in (x.get("title"), x.get("company")) if p),
+    "education": lambda x: ", ".join(p for p in (x.get("degree"), x.get("institution")) if p),
+    "projects": lambda x: x.get("name"),
+    "links": lambda x: x.get("url"),
+}
+_COMPARE_FIELDS = {"experience": ("start", "end", "location", "bullets"), "education": ("field", "start", "end", "grade"),
+                   "projects": ("bullets", "url"), "skills": (), "links": ("label",)}
+
+
+def compare_with_active(draft: dict) -> dict:
+    """What a new resume would add, change or no longer contain, compared with the current confirmed profile.
+    Nothing is applied until the user reviews and confirms the draft."""
+    active = active_profile()
+    new = (draft or {}).get("data") or {}
+    old = (active or {}).get("data") or {}
+    out = {"has_active": bool(active), "added": [], "changed": [], "missing": []}
+    for b in ("name", "email", "phone", "location", "headline"):
+        ov = ((old.get("basics") or {}).get(b) or {}).get("value")
+        nv = ((new.get("basics") or {}).get(b) or {}).get("value")
+        if ov and nv and ov.strip() != nv.strip():
+            out["changed"].append({"section": "basics", "item": b, "from": ov, "to": nv})
+        elif nv and not ov:
+            out["added"].append({"section": "basics", "item": b, "value": nv})
+        elif ov and not nv:
+            out["missing"].append({"section": "basics", "item": b, "value": ov})
+    for sec, key in _KEYS.items():
+        o = {key(x): x for x in old.get(sec) or [] if key(x).strip("|")}
+        n = {key(x): x for x in new.get(sec) or [] if key(x).strip("|")}
+        for k, x in n.items():
+            if k not in o:
+                out["added"].append({"section": sec, "item": _LABEL[sec](x)})
+            else:
+                diffs = [f for f in _COMPARE_FIELDS[sec] if (o[k].get(f) or None) != (x.get(f) or None)]
+                if diffs:
+                    out["changed"].append({"section": sec, "item": _LABEL[sec](x), "fields": diffs})
+        for k, x in o.items():
+            if k not in n:
+                out["missing"].append({"section": sec, "item": _LABEL[sec](x)})
+    return out

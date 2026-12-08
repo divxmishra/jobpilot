@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import traceback
 import uuid
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 from . import audit, db
 from .context import as_user, current_user, session_id
 
-_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="jobpilot-task")
+_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="jobpilot-task")  # discovery itself is capped at 2 (services/discovery.py)
+_submit_lock = threading.Lock()
 
 
 class TaskHandle:
@@ -44,15 +46,16 @@ def cancel(tid: str) -> dict | None:
 
 def submit(kind: str, fn: Callable[[TaskHandle], dict | None], *, label: str, unique: bool = True, sync: bool = False) -> dict:
     user = current_user()
-    if unique:
-        existing = running(kind, user["id"] if user else None)
-        if existing:
-            return get(existing["id"])
-    tid = "t_" + uuid.uuid4().hex[:12]
-    now = db.now_iso()
-    sess = session_id()
-    db.execute("INSERT INTO tasks(id, kind, status, progress, message, created_at, updated_at, user_id) VALUES (?,?,?,?,?,?,?,?)",
-               (tid, kind, "queued", 0, f"{label} queued", now, now, user["id"] if user else None))
+    with _submit_lock:  # check-and-insert atomically so two clicks/tabs can't start two runs
+        if unique:
+            existing = running(kind, user["id"] if user else None)
+            if existing:
+                return get(existing["id"]) | {"already_running": True}
+        tid = "t_" + uuid.uuid4().hex[:12]
+        now = db.now_iso()
+        sess = session_id()
+        db.execute("INSERT INTO tasks(id, kind, status, progress, message, created_at, updated_at, user_id) VALUES (?,?,?,?,?,?,?,?)",
+                   (tid, kind, "queued", 0, f"{label} queued", now, now, user["id"] if user else None))
 
     def run():
         with as_user(user, sess):

@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from . import audit, db, tasks
 from .config import ensure_dirs, settings
 from .context import NoUserContext, reset, set_user
-from .routers import accounts, admin, documents, jobs, profile, system
+from .routers import accounts, admin, documents, jobs, onboarding, profile, system
 from .services import auth, backups, discovery, emailer, entitlements, resume_parser, security
 
 log = logging.getLogger("jobpilot")
@@ -30,6 +30,11 @@ def _maintenance_loop():
             cfg = entitlements.system()
             now = datetime.now(timezone.utc)
             soon = (now + timedelta(days=int(cfg["trial_reminder_days"]))).isoformat()
+            from .routers.documents import notify_due_reminders
+            notify_due_reminders()  # in-app follow-up reminders
+            if not cfg.get("enforce_plans"):
+                security.cleanup()
+                continue  # MVP: plans are off, so no trial notices
             for t in db.query("SELECT t.user_id, t.ends_at, u.email FROM trials t JOIN users u ON u.id = t.user_id WHERE t.status = 'active' "
                               "AND t.ends_at <= ? AND t.reminder_sent_at IS NULL AND u.status = 'active'", (soon,)):
                 if t["ends_at"] > now.isoformat():
@@ -55,6 +60,8 @@ async def lifespan(app: FastAPI):
     recovery = backups.startup_recover() if settings.env != "test" else {"local_state": "skipped (test)", "restored": False}
     db.migrate()
     entitlements.seed_plans()
+    for note in auth.provision_env_accounts():
+        log.info("env accounts: %s", note)
     tasks.mark_interrupted()
     db.set_setting("last_startup_recovery", recovery | {"at": db.now_iso()})
     if recovery.get("restored") or recovery.get("errors"):
@@ -219,6 +226,7 @@ app.include_router(system.router)
 app.include_router(profile.router)
 app.include_router(jobs.router)
 app.include_router(documents.router)
+app.include_router(onboarding.router)
 
 FRONTEND = settings.frontend_dir
 app.mount("/static", StaticFiles(directory=FRONTEND), name="static")

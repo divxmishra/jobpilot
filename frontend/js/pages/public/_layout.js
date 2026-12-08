@@ -8,28 +8,15 @@ export function brand() {
     h("span", { class: "brand-mark" }, icon("check", 16)), h("span", null, "JobPilot"));
 }
 
-const SECTIONS = [["/#product", "Product"], ["/#how", "How It Works"], ["/#pricing", "Pricing"]];
-
 export function siteNav(session) {
   const authed = session?.authenticated;
-  const menu = h("div", { class: "nav-menu", id: "site-menu" },
-    h("nav", { class: "links", "aria-label": "Site" }, SECTIONS.map(([href, label]) => h("a", { href, onclick: () => setOpen(false) }, label))),
-    h("div", { class: "nav-auth" }, authed ? null : h("a", { class: "nav-login", href: "/login", onclick: () => setOpen(false) }, "Login")));
-  const toggle = h("button", { class: "btn btn-ghost btn-icon nav-toggle", "aria-label": "Open menu", "aria-expanded": "false", "aria-controls": "site-menu",
-    onclick: () => setOpen(toggle.getAttribute("aria-expanded") !== "true") }, icon("menu", 20));
-  const header = h("header", { class: "site-nav" }, h("div", { class: "inner" },
-    brand(), menu,
+  return h("header", { class: "site-nav" }, h("div", { class: "inner" },
+    h("a", { class: "brand site-brand", href: authed ? "/app" : "/", "aria-label": authed ? "JobPilot dashboard" : "JobPilot home" },
+      h("span", { class: "brand-mark" }, icon("check", 16)), h("span", null, "JobPilot")),
+    h("span", { class: "grow" }),
     h("div", { class: "cta" }, themeButton(),
-      authed ? h("a", { class: "btn btn-primary", href: "/app" }, "Open app") : h("a", { class: "btn btn-accent", href: "/register" }, "Get Started"),
-      toggle)));
-  function setOpen(open) {
-    header.classList.toggle("open", open);
-    toggle.setAttribute("aria-expanded", String(open));
-    toggle.setAttribute("aria-label", open ? "Close menu" : "Open menu");
-    mount(toggle, icon(open ? "x" : "menu", 20));
-  }
-  header.addEventListener("keydown", (e) => { if (e.key === "Escape" && header.classList.contains("open")) { setOpen(false); toggle.focus(); } });
-  return header;
+      authed ? h("a", { class: "btn btn-primary", href: "/app" }, "Open app")
+        : location.pathname === "/login" ? h("a", { class: "btn", href: "/register" }, "Create account") : h("a", { class: "btn", href: "/login" }, "Sign in"))));
 }
 
 export function openContact(cfg = {}, { subject: presetSubject = "" } = {}) {
@@ -51,13 +38,10 @@ export function openContact(cfg = {}, { subject: presetSubject = "" } = {}) {
 }
 
 export function siteFooter(cfg = {}) {
-  return h("footer", { class: "site-footer" }, h("div", { class: "inner" },
-    h("div", { class: "foot-brand" }, brand(), h("p", { class: "xs" }, "JobPilot never submits applications or sends messages for you.")),
-    h("nav", { class: "foot-links", "aria-label": "Footer" },
-      ...SECTIONS.map(([href, label]) => h("a", { href }, label)), h("a", { href: "/demo" }, "Demo"),
-      h("a", { href: "/privacy" }, "Privacy"), h("a", { href: "/terms" }, "Terms"),
-      h("button", { class: "linklike", onclick: () => openContact(cfg) }, "Contact")),
-    h("span", { class: "foot-copy xs mono" }, `© ${new Date().getFullYear()} JobPilot`)));
+  return h("footer", { class: "site-footer slim" }, h("div", { class: "inner" },
+    h("span", { class: "xs" }, `© ${new Date().getFullYear()} JobPilot · JobPilot never submits applications or sends messages for you.`),
+    h("nav", { class: "foot-links", "aria-label": "Footer" }, h("a", { href: "/" }, "Home"), h("a", { href: "/privacy" }, "Privacy"), h("a", { href: "/terms" }, "Terms"),
+      h("button", { class: "linklike", onclick: () => openContact(cfg) }, "Contact"))));
 }
 
 export function page(session, ...children) {

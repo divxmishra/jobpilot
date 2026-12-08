@@ -19,6 +19,14 @@ services:
         generateValue: true
       - key: JOBPILOT_PASSWORD          # legacy: also accepted as the one-time owner setup secret
         sync: false
+      - key: OWNER_EMAIL               # owner login managed here (skips onboarding); set together with OWNER_PASSWORD
+        sync: false
+      - key: OWNER_PASSWORD
+        sync: false
+      - key: SHARED_EMAIL              # optional shared NON-admin login for people you invite
+        sync: false
+      - key: SHARED_PASSWORD
+        sync: false
       - key: AI_PROVIDER                # fallback order; a provider is skipped until its key is set
         value: gemini,groq
       # Optional — add in the Render dashboard (never commit values):

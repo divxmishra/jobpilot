@@ -126,15 +126,15 @@ def test_below_threshold_never_recommended(fresh):
     assert fresh.post(f"/api/jobs/{job['id']}/resumes").status_code == 409
 
 
-def test_threshold_change_is_user_only_and_reevaluates(fresh):
+def test_threshold_is_fixed_at_65_and_saving_prefs_does_not_rescore(fresh):
     setup_profile(fresh, experienced_text())
     job = add_job(fresh, "Senior Backend Engineer", "Initech", JD_SENIOR)
     assert job["status"] == "qualified"
-    r = fresh.put("/api/preferences", json={"match_threshold": 99})
-    wait_task(fresh, r.json()["task"]["id"])
-    assert fresh.get(f"/api/jobs/{job['id']}").json()["status"] != "qualified"
-    acts = fresh.get("/api/activity?q=threshold").json()["items"]
-    assert any("threshold" in a["message"] for a in acts)
+    r = fresh.put("/api/preferences", json={"match_threshold": 99, "target_roles": ["Backend Engineer", "Platform Engineer"]})
+    assert r.status_code == 200 and r.json()["task"] is None
+    assert r.json()["preferences"]["match_threshold"] == 65                       # not user-adjustable
+    assert r.json()["scores_outdated"] is True                                   # flagged, recalculated on next discovery
+    assert fresh.get(f"/api/jobs/{job['id']}").json()["status"] == "qualified"
 
 
 def test_zero_qualifying_jobs_is_valid(fresh):
@@ -164,7 +164,7 @@ def test_score_never_rounded_up():
 # ------------------------------------------------------------------ resume tailoring & ATS
 def _qualified_job_with_resume(c):
     setup_profile(c, experienced_text())
-    job = add_job(c, "Senior Backend Engineer", "Initech", JD_SENIOR)
+    job = add_job(c, "Senior Backend Engineer", "Initech", JD_SENIOR, url="https://careers.initech.example/jobs/123")
     t = c.post(f"/api/jobs/{job['id']}/resumes").json()
     t = wait_task(c, t["id"])
     assert t["status"] == "succeeded", t
@@ -229,11 +229,14 @@ def test_master_profile_unchanged_by_tailoring(fresh):
 # ------------------------------------------------------------------ approval & applications
 def test_approval_and_application_tracking(fresh):
     job, r = _qualified_job_with_resume(fresh)
-    assert fresh.post("/api/applications", json={"job_id": job["id"]}).status_code == 409  # needs approved resume
     assert any(i["type"] == "resume_approval" for i in fresh.get("/api/approvals").json()["items"])
     assert fresh.post(f"/api/resumes/{r['id']}/approve").status_code == 200
-    a = fresh.post("/api/applications", json={"job_id": job["id"]}).json()
-    assert a["status"] == "prepared" and a["answers"]
+    a = fresh.post("/api/applications", json={"job_id": job["id"]})
+    assert a.status_code == 200, a.text
+    a = a.json()
+    assert a["status"] == "prepared" and a["status_label"] == "Application Started" and a["answers"]
+    assert a["resume_id"] == r["id"]                                  # the approved tailored resume is attached
+    assert a["official_link"]
     assert any("[You to fill]" in x["answer"] for x in a["answers"])  # never guessed
     assert fresh.post(f"/api/applications/{a['id']}/launch-browser").status_code == 409  # review first
     a = fresh.patch(f"/api/applications/{a['id']}", json={"status": "applied", "reviewed": True}).json()

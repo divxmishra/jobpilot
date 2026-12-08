@@ -21,6 +21,13 @@ WEIGHTS = {"required_skills": 35, "preferred_skills": 10, "keywords": 15, "exper
            "seniority": 10, "education": 5, "domain": 5, "preferences": 5}
 SENIORITY_LEVEL = {"intern": 0, "entry": 0, "mid": 2, "senior": 3, "lead": 4, "director": 4}
 TRANSFERABLE_CREDIT = 0.25
+MATCH_THRESHOLD = 65.0      # fixed product rule; not user- or AI-adjustable
+FRESH_DAYS = 7              # a "verified recent" job was originally posted within this many days
+FRESHER_MAX_YEARS = 2       # freshers may be shown roles asking up to this many years when freshers are explicitly eligible
+EXPLICIT_MANDATORY = re.compile(r"\b(must|mandatory|essential|required|requirement|non[- ]negotiable)\b", re.I)
+INDIA_REMOTE_OK = ("india", "anywhere", "worldwide", "global", "apac", "asia")
+# Seniority preference values (onboarding) -> job seniority levels they accept.
+SENIORITY_PREF = {"intern": {"intern"}, "entry": {"entry"}, "junior": {"entry"}, "mid": {"mid"}, "senior": {"senior", "lead"}}
 EDU_NAMES = {0: "none stated", 1: "higher secondary", 2: "diploma", 3: "bachelor's degree", 4: "master's degree", 5: "doctorate"}
 
 
@@ -96,17 +103,13 @@ def evaluate_gates(job: dict, req: dict, vp: dict, prefs: dict, confirmations: d
                            job.get("page_status_detail") or "Could not verify that the posting is open"))
 
     # 2. Freshness
-    max_age = prefs.get("max_job_age_days", 45)
-    if job.get("posted_at"):
-        try:
-            posted = datetime.fromisoformat(job["posted_at"].replace("Z", "+00:00")).date()
-            age = (date.today() - posted).days
-            gates.append(_gate("freshness", f"Posted within {max_age} days", "pass" if age <= max_age else "fail",
-                               f"Posted {age} day(s) ago ({posted.isoformat()})"))
-        except ValueError:
-            gates.append(_gate("freshness", f"Posted within {max_age} days", "pass", "Posting date format not recognised; age unknown"))
+    age = posting_age_days(job)
+    if age is None:
+        gates.append(_gate("freshness", f"Posted within {FRESH_DAYS} days", "unknown", "Posting date unknown (the source did not state one; never assumed)"))
     else:
-        gates.append(_gate("freshness", f"Posted within {max_age} days", "pass", "The source did not state a posting date (not assumed)"))
+        gates.append(_gate("freshness", f"Posted within {FRESH_DAYS} days", "pass" if age <= FRESH_DAYS else "warning",
+                           f"Originally posted {age} day(s) ago ({job['posted_at'][:10]})"
+                           + ("" if age <= FRESH_DAYS else " — older than 7 days, so not shown as a fresh recommendation")))
 
     # 3. Experience requirement
     e = req.get("experience", {})
@@ -118,6 +121,9 @@ def evaluate_gates(job: dict, req: dict, vp: dict, prefs: dict, confirmations: d
         elif exp["years"] >= need:
             gates.append(_gate("experience", f"At least {need:g} years' experience", "pass",
                                f"Verified experience: {exp['years']} years{'' if exp['precise'] else ' (some dates are year-only)'}", e.get("evidence")))
+        elif prefs.get("fresher") and need <= FRESHER_MAX_YEARS and e.get("fresher_ok"):
+            gates.append(_gate("experience", f"At least {need:g} years' experience", "pass",
+                               f"Asks for {need:g} years, but the posting explicitly welcomes freshers ('{e.get('fresher_evidence')}')", e.get("evidence")))
         elif not exp["precise"] and exp["years"] + 1 >= need:
             gates.append(_gate("experience", f"At least {need:g} years' experience", "needs_verification",
                                f"Verified experience ≈ {exp['years']} years but some dates are year-only", e.get("evidence")))
@@ -143,6 +149,23 @@ def evaluate_gates(job: dict, req: dict, vp: dict, prefs: dict, confirmations: d
                                f"The posting accepts equivalent experience; you have {exp['years']} verified years", ed.get("evidence")))
         else:
             gates.append(_gate("education", label, "fail", f"Your highest verified qualification is {EDU_NAMES[have]}", ed.get("evidence")))
+
+    # 4b. Explicitly mandatory skills (only lines that literally say must/mandatory/required)
+    ev = candidate_skill_evidence(vp)
+    have = {k.lower() for k in ev}
+    for it in req.get("required_skills", []):
+        line = it.get("evidence") or ""
+        if req.get("core_from_mentions") or not EXPLICIT_MANDATORY.search(line):
+            continue
+        if it["skill"].lower() in have:
+            continue
+        rel = [r for r in sk.related_to(it["skill"]) if r.lower() in have]
+        if rel:
+            gates.append(_gate(f"mandatory_skill:{it['skill']}", f"Mandatory skill: {it['skill']}", "needs_verification",
+                               f"Not in your verified profile (you have the related skill {rel[0]}); confirm if you have it", line))
+        else:
+            gates.append(_gate(f"mandatory_skill:{it['skill']}", f"Mandatory skill: {it['skill']}", "fail",
+                               "Stated as mandatory and not in your verified profile", line))
 
     # 5. Work authorisation
     wa = req.get("work_authorization", {})
@@ -182,7 +205,15 @@ def evaluate_gates(job: dict, req: dict, vp: dict, prefs: dict, confirmations: d
     else:
         gates.append(_gate("work_mode", "Work mode preference", "pass",
                            f"Job is {wm}" if wm != "unknown" else "Work mode not stated in the posting"))
-    locs = prefs.get("locations") or []
+    if wm == "remote":
+        jl = (job.get("location") or "").lower()
+        if not any(x in jl for x in INDIA_REMOTE_OK):
+            gates.append(_gate("remote_india", "Remote work from India allowed", "needs_verification",
+                               f"Remote role{' listed for ' + job['location'] if job.get('location') else ''}; the employer hasn't stated that "
+                               "applicants working from India are accepted"))
+    locs = [l for l in (prefs.get("locations") or []) if l.lower() not in ("anywhere in india",)]
+    if any(l.lower() == "anywhere in india" for l in prefs.get("locations") or []):
+        locs = locs + ["India"]
     if wm != "remote" and locs:
         if not job.get("location"):
             gates.append(_gate("location", "Location preference", "needs_verification", "The posting does not state a location"))
@@ -195,6 +226,8 @@ def evaluate_gates(job: dict, req: dict, vp: dict, prefs: dict, confirmations: d
     # 8. Employment type
     types = [t.lower() for t in prefs.get("employment_types") or []]
     et = (job.get("employment_type") or "").lower()
+    if not et and re.search(r"\bintern(ship)?\b", (job.get("title") or "").lower()):
+        et = "internship"
     if et and types and et not in types:
         gates.append(_gate("employment_type", "Employment type", "fail", f"Job is {et}; you want {', '.join(types)}"))
     elif types:
@@ -202,7 +235,8 @@ def evaluate_gates(job: dict, req: dict, vp: dict, prefs: dict, confirmations: d
 
     # 9. Seniority preference
     sen_pref = [s.lower() for s in prefs.get("seniority") or []]
-    if sen_pref and job.get("seniority") and job["seniority"] not in sen_pref:
+    accepted = set().union(*(SENIORITY_PREF.get(s, {s}) for s in sen_pref)) if sen_pref else set()
+    if sen_pref and job.get("seniority") and job["seniority"] not in accepted:
         gates.append(_gate("seniority_pref", "Seniority preference", "fail", f"Job seniority '{job['seniority']}' is outside your preference"))
 
     # 10a. Notice period (India): explicit employer requirement vs the user's notice period
@@ -214,8 +248,8 @@ def evaluate_gates(job: dict, req: dict, vp: dict, prefs: dict, confirmations: d
         need = nreq["max_days"]
         need_txt = "immediate joining" if need == 0 else f"notice of at most {need} days"
         if user_np is None:
-            gates.append(_gate("notice_period", label_np, "needs_verification",
-                               f"The posting asks for {need_txt}; set your notice period in Preferences", nreq.get("evidence")))
+            gates.append(_gate("notice_period", label_np, "unknown",
+                               f"The posting asks for {need_txt}; check this before applying", nreq.get("evidence")))
         elif user_np == "negotiable":
             gates.append(_gate("notice_period", label_np, "needs_verification",
                                f"The posting asks for {need_txt}; your notice period is negotiable — confirm you can meet it",
@@ -468,23 +502,33 @@ def compute_match(job: dict, req: dict, vp: dict, prefs: dict) -> dict:
     }
 
 
+def posting_age_days(job: dict) -> int | None:
+    """Days since the ORIGINAL posting date as stated by the source; None when unknown (scrape dates never count)."""
+    if not job.get("posted_at"):
+        return None
+    try:
+        return (date.today() - datetime.fromisoformat(job["posted_at"].replace("Z", "+00:00")).date()).days
+    except ValueError:
+        return None
+
+
 def decide(job: dict, elig: dict, match: dict, prefs: dict) -> tuple[str, str]:
-    """Return (status, explanation)."""
-    thr = float(prefs.get("match_threshold", 85))
-    margin = float(prefs.get("near_match_margin", 10))
+    """Return (status, explanation). Threshold is fixed at 65%; hard gates always win over the score."""
+    thr = MATCH_THRESHOLD
     if job.get("page_status") in ("closed", "expired", "not_found"):
-        return "expired", "The posting is closed, expired or removed."
+        return "expired", "Closed: " + (job.get("page_status_detail") or "the posting is closed or was removed.")
     fails = [g for g in elig["gates"] if g["result"] == "fail"]
     if fails:
-        return "not_eligible", "Failed hard gate(s): " + "; ".join(f"{g['label']} — {g['detail']}" for g in fails)
+        return "not_eligible", "Not eligible: " + "; ".join(f"{g['label']} — {g['detail']}" for g in fails)
     if not match.get("reliable"):
-        return "needs_review", "Not enough detail in the posting to score reliably."
+        return "needs_review", "Pending verification: not enough detail in the posting to establish eligibility."
     s = match["score"]
-    if elig["result"] == "needs_verification" and s >= thr - margin:
+    if elig["result"] == "needs_verification":
         pend = [g for g in elig["gates"] if g["result"] == "needs_verification"]
-        return "needs_review", f"Match {s}%. Needs your verification before it can be recommended: " + "; ".join(g["label"] for g in pend)
-    if s >= thr:
-        return "qualified", f"All hard gates passed and match {s}% ≥ {thr:g}% threshold."
-    if s >= thr - margin:
-        return "near_match", f"All hard gates passed but match {s}% is below the {thr:g}% threshold."
-    return "below_threshold", f"Match {s}% is well below the {thr:g}% threshold."
+        return "needs_review", f"Match {s / 10:.1f}/10. Pending verification: " + "; ".join(g["label"] for g in pend)
+    if s < thr:
+        return "near_match", f"Eligible, but match {s / 10:.1f}/10 is below the 6.5/10 minimum."
+    age = posting_age_days(job)
+    if age is not None and age > FRESH_DAYS:
+        return "stale", f"Match {s / 10:.1f}/10, but it was posted {age} days ago (older than {FRESH_DAYS} days)."
+    return "qualified", f"Eligible and verified; match {s / 10:.1f}/10 ≥ 6.5/10" + ("" if age is not None else " (posting date unknown)") + "."

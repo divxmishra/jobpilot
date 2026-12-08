@@ -201,53 +201,69 @@ export async function render(ctx) {
 
   // ---------------------------------------------------------------- render
   const optOut = h("input", { type: "checkbox", id: "a-opt", checked: !!u.analytics_opt_out });
-  mount(ctx.root, pageHead({ title: "Account & security", desc: "Your details, sign-in security, devices, login history, data export and deletion." }),
-    a.on_hold ? callout("warn", h("span", null, h("strong", null, "Sensitive actions are paused. "), `After an unusual sign-in we paused email/phone changes, exports and deletion until ${fmt.dateTime(a.hold_until)}. `,
-      h("a", { href: "/forgot-password" }, "Reset your password"), " to lift this now.")) : null,
-    h("div", { class: "split" },
-      section("Profile", h("div", { class: "stack" },
-        h("label", { class: "field", for: "a-name" }, "Full name", name),
-        h("button", { class: "btn btn-primary", style: { alignSelf: "flex-start" }, onclick: (e) => withBusy(e.currentTarget, async () => {
-          try { await patch("/api/account", { name: name.value }); toast("Saved", "success"); await ctx.refreshSession(); } catch (er) { toast(er.message, "error"); } }) }, "Save"),
-        h("hr", { class: "sep" }), emailRow, h("hr", { class: "sep" }), phoneRow,
-        h("div", { class: "xs muted" }, `Member since ${fmt.date(u.created_at)}${u.google_linked ? " · Google sign-in linked" : ""}`))),
-      section(u.has_password ? "Password" : "Set a password", h("div", { class: "stack" },
-        u.has_password ? h("label", { class: "field", for: "a-cur" }, "Current password", cur)
-          : h("div", { class: "stack" }, h("p", { class: "small text-2" }, "You sign in with Google. To also set a password, confirm it's you with Google first."),
-            h("a", { class: "btn btn-sm", href: "/api/auth/google/start?intent=reauth", style: { alignSelf: "flex-start" } }, icon("shield", 14), "Confirm with Google")),
-        h("label", { class: "field", for: "a-new" }, "New password", nw, passwordHint("a-new-hint")),
-        h("label", { class: "field", for: "a-new2" }, "Confirm new password", nw2), pwOut,
-        h("p", { class: "xs muted" }, "Other devices are signed out and you'll get an email notice."), pwBtn)),
-      section("Signed-in devices", h("div", { class: "stack" }, h("p", { class: "small text-2" }, "Sign out any session you don't recognise, then change your password."), sessionsEl)),
-      section("Login history", historyEl),
-      section("Security", h("div", { class: "stack" },
-        h("p", { class: "small text-2" }, "Download your login history, sessions and security events (never passwords, codes or tokens)."),
-        h("button", { class: "btn", style: { alignSelf: "flex-start" }, onclick: (e) => withBusy(e.currentTarget, async () => {
-          try { await downloadSensitive("/api/account/security-export", "jobpilot-security-export.json", { ...suOpts, reason: "Exporting security data is a sensitive action." }); }
-          catch (er) { toast(er.message, "error"); } }) }, icon("download", 16), "Download security data"),
-        h("hr", { class: "sep" }),
-        h("p", { class: "small text-2" }, "Think someone else used your account? Secure it: every device is signed out and a password reset is required. Your resumes, jobs and applications stay safe."),
-        h("button", { class: "btn btn-danger", style: { alignSelf: "flex-start" }, onclick: async () => {
-          if (!(await confirmDialog({ title: "Secure your account?", message: "All devices, including this one, will be signed out. You'll need to reset your password by email before signing in again.", confirmLabel: "Secure my account", danger: true }))) return;
-          try { const r = await post("/api/account/secure"); location.href = r.next; } catch (er) { toast(er.message, "error"); }
-        } }, icon("shield", 16), "This wasn't me: secure my account"))),
+  const fmtBtn = (label, url, file, reason) => h("button", { class: "btn btn-sm", onclick: (e) => withBusy(e.currentTarget, async () => {
+    try { await downloadSensitive(url, file, { ...suOpts, reason }); } catch (er) { toast(er.message, "error"); } }) }, icon("download", 14), label);
+  const parts = {
+    security: [
+      a.on_hold ? callout("warn", h("span", null, h("strong", null, "Sensitive actions are paused. "), `After an unusual sign-in we paused email/phone changes, exports and deletion until ${fmt.dateTime(a.hold_until)}. `,
+        h("a", { href: "/forgot-password" }, "Reset your password"), " to lift this now.")) : null,
+      h("div", { class: "split" },
+        section("Account details", h("div", { class: "stack" },
+          h("label", { class: "field", for: "a-name" }, "Full name", name),
+          h("button", { class: "btn btn-primary", style: { alignSelf: "flex-start" }, onclick: (e) => withBusy(e.currentTarget, async () => {
+            try { await patch("/api/account", { name: name.value }); toast("Saved", "success"); await ctx.refreshSession(); } catch (er) { toast(er.message, "error"); } }) }, "Save"),
+          h("hr", { class: "sep" }), emailRow, h("hr", { class: "sep" }), phoneRow,
+          h("div", { class: "xs muted" }, `Member since ${fmt.date(u.created_at)}${u.google_linked ? " · Google sign-in linked" : ""}`))),
+        section(u.has_password ? "Password" : "Set a password", h("div", { class: "stack" },
+          u.has_password ? h("label", { class: "field", for: "a-cur" }, "Current password", cur)
+            : h("div", { class: "stack" }, h("p", { class: "small text-2" }, "You sign in with Google. To also set a password, confirm it's you with Google first."),
+              h("a", { class: "btn btn-sm", href: "/api/auth/google/start?intent=reauth", style: { alignSelf: "flex-start" } }, icon("shield", 14), "Confirm with Google")),
+          h("label", { class: "field", for: "a-new" }, "New password", nw, passwordHint("a-new-hint")),
+          h("label", { class: "field", for: "a-new2" }, "Confirm new password", nw2), pwOut,
+          h("p", { class: "xs muted" }, "Other devices are signed out and you'll get an email notice."), pwBtn)),
+        section("Signed-in devices", h("div", { class: "stack" }, h("p", { class: "small text-2" }, "Sign out any session you don't recognise, then change your password."), sessionsEl)),
+        section("Login history", historyEl),
+        section("Security", h("div", { class: "stack" },
+          h("p", { class: "small text-2" }, "Download your login history, sessions and security events (never passwords, codes or tokens)."),
+          h("button", { class: "btn", style: { alignSelf: "flex-start" }, onclick: (e) => withBusy(e.currentTarget, async () => {
+            try { await downloadSensitive("/api/account/security-export", "jobpilot-security-export.json", { ...suOpts, reason: "Exporting security data is a sensitive action." }); }
+            catch (er) { toast(er.message, "error"); } }) }, icon("download", 16), "Download security data"),
+          h("hr", { class: "sep" }),
+          h("p", { class: "small text-2" }, "Think someone else used your account? Secure it: every device is signed out and a password reset is required. Your resumes, jobs and applications stay safe."),
+          h("button", { class: "btn btn-danger", style: { alignSelf: "flex-start" }, onclick: async () => {
+            if (!(await confirmDialog({ title: "Secure your account?", message: "All devices, including this one, will be signed out. You'll need to reset your password by email before signing in again.", confirmLabel: "Secure my account", danger: true }))) return;
+            try { const r = await post("/api/account/secure"); location.href = r.next; } catch (er) { toast(er.message, "error"); }
+          } }, icon("shield", 16), "This wasn't me: secure my account"))))],
+    data: [section("Export your data", h("div", { class: "stack" },
+      h("p", { class: "small text-2" }, "Exports never include passwords, session tokens, API keys or other secrets. You'll confirm it's you first."),
+      h("div", { class: "row wrap" },
+        fmtBtn("Everything (ZIP with files)", "/api/data/export?format=zip", "jobpilot-export.zip", "Exporting your personal data is a sensitive action."),
+        fmtBtn("Records (JSON)", "/api/data/export?format=json", "jobpilot-export.json", "Exporting your personal data is a sensitive action."),
+        fmtBtn("Records (YAML)", "/api/data/export?format=yaml", "jobpilot-export.yaml", "Exporting your personal data is a sensitive action.")),
+      h("div", { class: "row wrap" }, h("a", { class: "btn btn-sm", href: "/api/profile/export?format=pdf", download: "" }, icon("download", 14), "Profile (PDF)"),
+        h("a", { class: "btn btn-sm", href: "/api/profile/export?format=docx", download: "" }, icon("download", 14), "Profile (DOCX)")),
+      h("p", { class: "xs muted" }, "Tailored resumes download as PDF/DOCX from Resume Studio.")))],
+    manage: [
       section("Analytics & privacy", h("div", { class: "stack" },
         h("p", { class: "small text-2" }, "JobPilot records privacy-conscious usage events (never resume text, answers, messages or keystrokes). ", h("a", { href: "/privacy" }, "Read the disclosure")),
         h("label", { class: "check", for: "a-opt" }, optOut, "Opt out of non-essential usage analytics"),
         h("button", { class: "btn", style: { alignSelf: "flex-start" }, onclick: (e) => withBusy(e.currentTarget, async () => {
           try { await patch("/api/account", { analytics_opt_out: optOut.checked }); toast("Privacy preference saved", "success"); } catch (er) { toast(er.message, "error"); } }) }, "Save preference"))),
-      section("Your data", h("div", { class: "stack" },
-        h("button", { class: "btn", style: { alignSelf: "flex-start" }, onclick: (e) => withBusy(e.currentTarget, async () => {
-          try { await downloadSensitive("/api/data/export", "jobpilot-export.zip", { ...suOpts, reason: "Exporting your personal data is a sensitive action." }); }
-          catch (er) { toast(er.message, "error"); } }) }, icon("download", 16), "Export all my data"),
-        h("hr", { class: "sep" }),
-        h("p", { class: "small text-2" }, "Delete your account and all personal data: profile, resumes, uploaded files, jobs, applications, contacts, settings, login history and sessions. Payment records (if any) are kept without your name for accounting. This cannot be undone."),
+      section("Delete account", h("div", { class: "stack" },
+        h("p", { class: "small" }, h("strong", null, "What is deleted: "), "your profile, original and tailored resumes, uploaded files and attachments, jobs, applications, notes, reminders, contacts, settings, login history and sessions."),
+        h("p", { class: "small text-2" }, h("strong", null, "Backups: "), "encrypted backup copies made before deletion can't be edited, so your data may remain inside them until they are replaced. JobPilot keeps the 14 most recent backups and makes one at least every 6 hours, so these copies are removed within about 3.5 days. They are encrypted and only the owner can restore them."),
+        h("p", { class: "small text-2" }, "Payment records (if any) are kept without your name for accounting. This cannot be undone — export your data first if you want a copy."),
         h("button", { class: "btn btn-danger", style: { alignSelf: "flex-start" }, onclick: async () => {
-          const ok = await confirmDialog({ title: "Delete your account?", message: "Everything in your account is permanently deleted. Export first if you want a copy.", confirmLabel: "Delete my account", danger: true, typed: "DELETE MY ACCOUNT" });
+          if (!(await stepUp({ ...suOpts, reason: "Deleting your account is permanent." }))) return;
+          const ok = await confirmDialog({ title: "Delete your account permanently?", message: "This is the final step. Everything listed above is deleted now and can't be recovered.", confirmLabel: "Delete my account", danger: true, typed: "DELETE MY ACCOUNT" });
           if (!ok) return;
           try { const r = await withStepUp(() => api("/api/account/delete", { method: "POST", body: { confirm: "DELETE MY ACCOUNT" } }), { ...suOpts, reason: "Deleting your account is permanent." });
             if (r) location.href = "/?deleted=1"; } catch (er) { toast(er.message, "error"); }
-        } }, icon("trash", 16), "Delete account")))));
+        } }, icon("trash", 16), "Delete my account")))],
+  };
+  const only = ctx.part;
+  if (only) mount(ctx.root, ...parts[only]);
+  else mount(ctx.root, pageHead({ title: "Account & security", desc: "Your details, sign-in security, devices, login history, data export and deletion." }), ...parts.security, ...parts.data, ...parts.manage);
   loadSessions();
   loadHistory();
   void stepUp;

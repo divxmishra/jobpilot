@@ -1,6 +1,6 @@
 import { h, icon, mount, clear, fmt } from "../ui/dom.js";
 import { api, get, post, put } from "../api.js";
-import { badge, callout, confirmDialog, errorState, loading, meter, toast, withBusy } from "../ui/components.js";
+import { badge, callout, confirmDialog, errorState, loading, meter, modal, toast, withBusy } from "../ui/components.js";
 import { pageHead, section } from "./_common.js";
 
 const KM_LABEL = { directly_evidenced: ["Directly evidenced", "ok"], transferable: ["Transferable (context only)", "partial"],
@@ -49,11 +49,24 @@ export async function render(ctx) {
           if (!(await confirmDialog({ title: "Approve this resume?", message: `You're approving v${r.version} (estimated ATS ${ats.score}/100) for "${r.job.title}". Approval only marks it ready — nothing is sent or submitted.`, confirmLabel: "Approve" }))) return;
           withBusy(e.target, async () => { try { await post(`/api/resumes/${id}/approve`); toast("Resume approved", "success"); ctx.refreshCounts(); load(); } catch (er) { toast(er.message, "error"); } });
         } }, icon("check", 16), "Approve") : null,
-      r.status === "approved" ? h("a", { class: "btn btn-primary", href: `/app/applications?prepare=${r.job.id}` }, icon("briefcase", 16), "Prepare application") : null,
+      r.status === "approved" ? h("a", { class: "btn btn-primary", href: `/app/jobs/${r.job.id}` }, icon("briefcase", 16), "Go to job") : null,
+      h("button", { class: "btn btn-ghost", onclick: () => renameDialog() }, icon("edit", 16), "Rename"),
+      h("button", { class: "btn btn-ghost danger-text", onclick: async (e) => {
+        if (!(await confirmDialog({ title: "Delete this tailored resume?", message: "This version and its PDF/DOCX files are deleted permanently. Your original uploaded resume is not affected.", confirmLabel: "Delete", danger: true }))) return;
+        withBusy(e.currentTarget, async () => { const { del } = await import("../api.js"); await del(`/api/resumes/${id}`); toast("Tailored resume deleted", "info"); ctx.navigate("/app/resumes"); });
+      } }, icon("trash", 16), "Delete"),
     ];
+    function renameDialog() {
+      const inp = h("input", { id: "rn", value: r.name || `${r.job.title} — ${r.job.company}`, maxlength: 120 });
+      const m = modal({ title: "Rename resume", body: h("label", { class: "field", for: "rn" }, "Name", inp),
+        footer: [h("button", { class: "btn", onclick: () => m.close() }, "Cancel"), h("button", { class: "btn btn-primary", onclick: (e) => withBusy(e.currentTarget, async () => {
+          if (!inp.value.trim()) return; await put(`/api/resumes/${id}/name`, { name: inp.value.trim() }); m.close(); toast("Renamed", "success"); load();
+        }) }, "Save")] });
+      inp.focus(); inp.select();
+    }
 
     mount(ctx.root,
-      pageHead({ title: `${r.job.title} — v${r.version}`, desc: `${r.job.company} · built from verified profile v${r.profile_version}`,
+      pageHead({ title: r.name || `${r.job.title} — v${r.version}`, desc: `${r.job.company} · ${r.job.title} · generated ${fmt.date(r.created_at)} · built from confirmed profile v${r.profile_version}`,
         crumbs: [{ label: "Resume Studio", href: "/app/resumes" }, { label: r.job.title, href: `/app/jobs/${r.job.id}` }, { label: `v${r.version}` }], actions }),
       h("div", { class: "grid grid-3 mb-4" },
         h("div", { class: "card stat" }, h("span", { class: "label" }, icon("target", 15), "Estimated ATS compatibility"),
@@ -75,12 +88,16 @@ export async function render(ctx) {
     function comparePanel() {
       const found = new Set(ats.found_terms.map((t) => t.term.toLowerCase()));
       const missing = ats.missing_terms.filter((t) => t.kind !== "keyword").map((t) => t.term);
-      return h("div", { class: "split" },
-        section("Job description", h("div", { class: "stack" },
+      const jdPane = section("Job posting", h("div", { class: "stack" },
           h("div", { class: "legend" }, h("span", null, h("i", { style: { background: "var(--success-soft)", border: "1px solid var(--success)" } }), "In your resume"),
             h("span", null, h("i", { style: { background: "var(--danger-soft)", border: "1px solid var(--danger)" } }), "Missing (skill gap — not claimed)")),
-          h("div", { class: "jd-pane" }, highlight(r.job.description || "", [...found], missing)))),
-        section("Tailored resume preview", preview(r), { actions: [h("span", { class: "xs muted" }, "Rendered from the actual PDF")] }));
+          h("div", { class: "jd-pane" }, highlight(r.job.description || "", [...found], missing))));
+      const resPane = section("Tailored resume", preview(r), { actions: [h("span", { class: "xs muted" }, "Rendered from the actual PDF")] });
+      const wrap = h("div", { class: "split compare-split", "data-show": "job" }, jdPane, resPane);
+      const mt = h("div", { class: "seg mobile-only", role: "tablist", "aria-label": "Show" },
+        h("button", { role: "tab", "aria-selected": "true", onclick: (e) => { wrap.dataset.show = "job"; mt.querySelectorAll("button").forEach((b) => b.setAttribute("aria-selected", String(b === e.currentTarget))); } }, "Job Posting"),
+        h("button", { role: "tab", "aria-selected": "false", onclick: (e) => { wrap.dataset.show = "resume"; mt.querySelectorAll("button").forEach((b) => b.setAttribute("aria-selected", String(b === e.currentTarget))); } }, "Tailored Resume"));
+      return h("div", { class: "stack" }, mt, wrap);
     }
 
     function atsPanel() {

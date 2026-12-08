@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import os
+
 from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from .. import audit, db, tasks
@@ -15,7 +18,8 @@ from ..files import data_path
 from ..services import pipeline, profile_service as ps, resume_parser
 
 router = APIRouter(prefix="/api", tags=["profile"])
-ALLOWED = {".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
+ALLOWED = {".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+           ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
 SUPPORTING = {".pdf", ".docx", ".png", ".jpg", ".jpeg"}
 
 
@@ -65,20 +69,63 @@ async def _read_upload(file: UploadFile, allowed: set[str]) -> bytes:
     return data
 
 
+def _needs_ocr(filename: str, data: bytes) -> bool:
+    name = (filename or "").lower()
+    if name.endswith(resume_parser.IMAGE_EXTS):
+        return True
+    if name.endswith(".pdf"):
+        import io
+        from pypdf import PdfReader
+        try:
+            return len("".join((p.extract_text() or "") for p in PdfReader(io.BytesIO(data)).pages).strip()) < 30
+        except Exception:
+            return False
+    return False
+
+
+def _draft_from_text(up: dict) -> dict:
+    draft = ps.create_draft_from_upload(up["id"])
+    tracking.event("resume_analyzed", feature="profile", actor="system")
+    return {"draft": draft, "comparison": ps.compare_with_active(draft) if ps.active_profile() else None}
+
+
+def _store_and_parse(filename: str, data: bytes, mime: str | None) -> dict:
+    """Store the original (always kept), then read it. Parse failures fall back to manual entry."""
+    up = ps.save_upload("master_resume", filename, data, mime, extract=False)
+    try:
+        text = resume_parser.extract_text(filename, data)
+    except resume_parser.ParseError as e:
+        audit.log("failure", "resume_parse_failed", f"Could not read '{filename}': {e}", level="warning")
+        return {"upload": {k: up[k] for k in ("id", "filename", "size", "sha256", "created_at")}, "draft": blank_draft(), "parse_error": str(e)}
+    db.execute("UPDATE uploads SET extracted_text = ? WHERE id = ? AND user_id = ?", (text, up["id"], uid()))
+    up["extracted_text"] = text
+    return {"upload": {k: up[k] for k in ("id", "filename", "size", "sha256", "created_at")}, **_draft_from_text(up)}
+
+
 @router.post("/profile/upload")
 async def upload_resume(file: UploadFile = File(...)):
     data = await _read_upload(file, set(ALLOWED))
+    ext = os.path.splitext((file.filename or "").lower())[1]
+    declared = (file.content_type or "").split(";")[0].strip().lower()
+    if declared in set(ALLOWED.values()) and declared != ALLOWED[ext]:
+        raise HTTPException(422, f"The file type ({declared}) doesn't match its extension ({ext}).")
+    try:
+        resume_parser.validate_file(file.filename, data)
+    except resume_parser.ParseError as e:
+        raise HTTPException(422, str(e))
     entitlements.check("storage_mb", max(1, len(data) // (1024 * 1024)))
     entitlements.consume("resume_analysis")
-    try:
-        up = ps.save_upload("master_resume", file.filename, data, file.content_type)
-    except resume_parser.ParseError as e:
-        audit.log("failure", "resume_parse_failed", f"Could not read '{file.filename}': {e}", level="warning")
-        raise HTTPException(422, str(e))
-    draft = ps.create_draft_from_upload(up["id"])
     tracking.event("resume_uploaded", feature="profile")
-    tracking.event("resume_analyzed", feature="profile", actor="system")
-    return {"upload": {k: up[k] for k in ("id", "filename", "size", "sha256", "created_at")}, "draft": draft}
+    name, mime = file.filename, file.content_type
+    if await run_in_threadpool(_needs_ocr, name, data):
+        # Scanned PDF / image: OCR is slow on the small server (measured ~1 min per page at 0.1 CPU), so it runs as a
+        # background task with progress instead of holding the request open.
+        def work(t):
+            t.progress(0.1, "Reading your scanned resume (this can take a minute or two per page)")
+            out = _store_and_parse(name, data, mime)
+            return {"draft_id": out["draft"]["id"], "parse_error": out.get("parse_error"), "upload_id": out["upload"]["id"]}
+        return {"task": tasks.submit("resume_ocr", work, label="Reading scanned resume"), "ocr": True}
+    return await run_in_threadpool(_store_and_parse, name, data, mime)
 
 
 @router.post("/profile/supporting")
@@ -138,10 +185,18 @@ def discard_draft(vid: int):
 @router.post("/profile/versions/{vid}/confirm")
 def confirm(vid: int):
     v = ps.confirm_draft(vid)
-    t = None
+    # Spec 15: scores are marked possibly outdated and recalculated on the next discovery run (no immediate AI calls).
     if db.query_one("SELECT COUNT(*) n FROM jobs WHERE user_id = ?", (uid(),))["n"]:
-        t = tasks.submit("reevaluate", pipeline.reevaluate_all, label="Re-evaluating jobs against your updated profile")
-    return {"version": v, "task": t}
+        ps.mark_scores_outdated()
+    return {"version": v, "task": None}
+
+
+@router.get("/profile/versions/{vid}/compare")
+def compare(vid: int):
+    v = ps.get_version(vid)
+    if not v:
+        raise HTTPException(404, "Version not found")
+    return ps.compare_with_active(v)
 
 
 @router.get("/profile/cv.md", response_class=PlainTextResponse)
@@ -160,12 +215,10 @@ def get_prefs():
 
 @router.put("/preferences")
 def put_prefs(body: Preferences):
-    old = ps.get_preferences()
-    new = ps.save_preferences(body.model_dump())
-    t = None
-    if db.query_one("SELECT COUNT(*) n FROM jobs WHERE user_id = ?", (uid(),))["n"] and old != new:
-        t = tasks.submit("reevaluate", pipeline.reevaluate_all, label="Re-evaluating jobs against your preferences")
-    return {"preferences": new, "task": t}
+    new = ps.save_preferences(body.model_dump(exclude_unset=True))
+    # Saving never starts discovery or re-scoring by itself (spec 15/16): scores are flagged as possibly outdated and
+    # recalculated on the next manual or scheduled discovery run.
+    return {"preferences": new, "task": None, "scores_outdated": bool(db.get_user_setting("scores_outdated_since", None))}
 
 
 @router.post("/preferences/import")

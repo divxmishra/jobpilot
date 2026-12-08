@@ -1,21 +1,38 @@
-"""Discovery from the user's target-company registry (portals.yml) using official,
-public job-board APIs. Also re-validates previously found jobs (closed/expired)."""
+"""Job discovery from the server-side source registry (services/sources.py) using official, public
+job-board APIs (Greenhouse, Lever, Ashby) and Remotive searches built from the user's target roles.
+
+Rules (approved spec, Part 8):
+- Sources fail independently: limited retries, failures are reported, other sources continue.
+- Verified recent = original posting date within 7 days; undated jobs are kept but labelled.
+- Existing results are never deleted when a run fails.
+- One run per user at a time (tasks.submit unique=True).
+- Automatic discovery every 24 hours.
+"""
 from __future__ import annotations
 
 import re
 import threading
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from .. import audit, db
 from ..context import as_user, uid
 from ..config import settings
 from . import job_extract as jx
-from . import net, pipeline, profile_service as ps
+from . import net, pipeline, profile_service as ps, sources
+from .evaluation import FRESH_DAYS
 from .textutil import tokens
 
 MAX_PROCESS_PER_RUN = 80  # default; admin-configurable via system settings
-ROLE_STOP = {"senior", "junior", "lead", "staff", "principal", "intern", "associate", "manager", "remote", "hybrid", "india"}
+ROLE_STOP = {"senior", "junior", "lead", "staff", "principal", "intern", "associate", "manager", "remote", "hybrid", "india",
+             "engineer", "developer", "specialist", "executive", "i", "ii", "iii", "sr", "jr", "trainee"}
+RETRIES = 2
+INDIA_HINTS = ("india", "bengaluru", "bangalore", "mumbai", "pune", "hyderabad", "gurgaon", "gurugram", "delhi", "noida", "chennai",
+               "kolkata", "ahmedabad", "jaipur", "kochi", "remote", "anywhere", "worldwide", "global", "apac", "asia")
+
+_cache: dict[str, tuple[float, object]] = {}
+_cache_lock = threading.Lock()
+CACHE_TTL = 20 * 60
 
 
 def _role_terms(prefs: dict, vp: dict) -> set[str]:
@@ -25,64 +42,119 @@ def _role_terms(prefs: dict, vp: dict) -> set[str]:
         roles.append(vp["basics"]["headline"])
     terms = set()
     for r in roles:
-        terms |= {t for t in tokens(r) if t not in ROLE_STOP}
+        terms |= {t for t in tokens(r) if t not in ROLE_STOP and len(t) > 1}
     return terms
 
 
 def _relevant(title: str, terms: set[str]) -> bool:
     if not terms:
-        return True
-    return bool({t for t in tokens(title)} & terms)
+        return False  # no target roles yet: nothing is relevant (never guess roles)
+    return bool(set(tokens(title)) & terms)
 
 
-def _too_old(posted: str | None, max_days: int) -> bool:
+def _age_days(posted: str | None) -> int | None:
     if not posted:
-        return False
+        return None
     try:
-        d = datetime.fromisoformat(posted.replace("Z", "+00:00")).date()
-        return (date.today() - d).days > max_days
+        return (date.today() - datetime.fromisoformat(str(posted).replace("Z", "+00:00")).date()).days
     except ValueError:
-        return False
+        return None
 
 
-def list_source(c: dict) -> tuple[list[dict], str | None]:
-    """Return (list of extracted job dicts, error)."""
+def _too_old(posted: str | None, max_days: int = FRESH_DAYS) -> bool:
+    a = _age_days(posted)
+    return a is not None and a > max_days
+
+
+def _location_ok(loc: str | None, prefs: dict) -> bool:
+    l = (loc or "").lower()
+    if not l:
+        return True
+    if any(h in l for h in INDIA_HINTS):
+        return True
+    return any(p.lower() in l for p in (prefs.get("locations") or []) if p and p.lower() != "anywhere in india")
+
+
+def _fetch_json(url: str):
+    """Official API fetch with a short shared cache (many users hit the same boards) and limited retries."""
+    now = time.time()
+    with _cache_lock:
+        hit = _cache.get(url)
+        if hit and now - hit[0] < CACHE_TTL:
+            return hit[1], None
+    err = None
+    for attempt in range(RETRIES + 1):
+        st, data, err = net.fetch_json(url)
+        if not err:
+            with _cache_lock:
+                if len(_cache) > 60:
+                    _cache.pop(next(iter(_cache)))
+                _cache[url] = (now, data)
+            return data, None
+        if st and 400 <= st < 500 and st != 429:
+            break  # a 404 will not fix itself
+        time.sleep(1.5 * (attempt + 1))
+    return None, err
+
+
+def list_source(c: dict, terms: set[str] | None = None, prefs: dict | None = None) -> tuple[list[dict], str | None]:
+    """Return (extracted job dicts, error). With `terms`, irrelevant/old/out-of-area listings are skipped before
+    any detail request, so large boards stay cheap on the 512 MB server."""
+    prefs = prefs or {}
     ats, tok = c["ats"], (c.get("token") or "").strip()
+
+    def keep(title, loc, posted):
+        if terms is None:
+            return True
+        return _relevant(title or "", terms) and not _too_old(posted) and _location_ok(loc, prefs)
+
     out: list[dict] = []
     if ats == "greenhouse":
-        st, data, err = net.fetch_json(f"https://boards-api.greenhouse.io/v1/boards/{tok}/jobs?content=true")
+        data, err = _fetch_json(f"https://boards-api.greenhouse.io/v1/boards/{tok}/jobs")
         if err:
             return [], err
         for j in (data or {}).get("jobs", []):
-            out.append(jx.from_greenhouse(tok, str(j.get("id")), j.get("absolute_url") or "", data=dict(j, company_name=c["name"])))
+            if not keep(j.get("title"), (j.get("location") or {}).get("name"), j.get("first_published")):
+                continue
+            x = jx.from_greenhouse(tok, str(j.get("id")), j.get("absolute_url") or "")  # detail request for the full description
+            x["company"] = c["name"]
+            out.append(x)
     elif ats == "lever":
-        st, data, err = net.fetch_json(f"https://api.lever.co/v0/postings/{tok}?mode=json")
+        data, err = _fetch_json(f"https://api.lever.co/v0/postings/{tok}?mode=json")
         if err:
             return [], err
         for j in data or []:
+            posted = datetime.fromtimestamp(j["createdAt"] / 1000, timezone.utc).isoformat() if j.get("createdAt") else None
+            if not keep(j.get("text"), (j.get("categories") or {}).get("location"), posted):
+                continue
             x = jx.from_lever(tok, j.get("id"), j.get("hostedUrl") or "", data=j)
             x["company"] = c["name"]
             out.append(x)
     elif ats == "ashby":
-        st, data, err = net.fetch_json(f"https://api.ashbyhq.com/posting-api/job-board/{tok}?includeCompensation=true")
+        data, err = _fetch_json(f"https://api.ashbyhq.com/posting-api/job-board/{tok}?includeCompensation=true")
         if err:
             return [], err
         for j in (data or {}).get("jobs", []):
             if j.get("isListed") is False:
+                continue
+            if not keep(j.get("title"), j.get("location"), j.get("publishedAt")):
                 continue
             x = jx.from_ashby(tok, j.get("id"), j.get("jobUrl") or "", data=j)
             x["company"] = c["name"]
             out.append(x)
     elif ats == "remotive":
         from urllib.parse import quote
-        st, data, err = net.fetch_json(f"https://remotive.com/api/remote-jobs?search={quote(tok)}&limit=50")
+        data, err = _fetch_json(f"https://remotive.com/api/remote-jobs?search={quote(tok)}&limit=50")
         if err:
             return [], err
         for j in (data or {}).get("jobs", []):
+            posted = (j.get("publication_date") or "")[:10] or None
+            if not keep(j.get("title"), j.get("candidate_required_location"), posted):
+                continue
             x = jx._empty("remotive", j.get("url") or "")
             x.update(title=j.get("title"), company=j.get("company_name"), location=j.get("candidate_required_location"),
                      work_mode="remote", employment_type=(j.get("job_type") or "").replace("_", "-") or None,
-                     posted_at=(j.get("publication_date") or "")[:10] or None, external_id=str(j.get("id")),
+                     posted_at=posted, external_id=str(j.get("id")),
                      description=jx.html_to_text(j.get("description") or ""), salary_text=j.get("salary") or None,
                      page_status="active", page_status_detail="Listed on the Remotive public API")
             out.append(jx.finalize(x))
@@ -97,46 +169,70 @@ def list_source(c: dict) -> tuple[list[dict], str | None]:
     return out, None
 
 
+def _reevaluate_outdated(task) -> int:
+    """Profile/criteria changed since the last run: re-score active jobs now (deterministic; AI only if enabled)."""
+    if not db.get_user_setting("scores_outdated_since", None):
+        return 0
+    ids = [r["id"] for r in db.query("SELECT id FROM jobs WHERE user_id = ? AND status NOT IN ('dismissed','expired')", (uid(),))]
+    for i, jid in enumerate(ids):
+        if task and task.cancelled():
+            break
+        if task:
+            task.progress(0.05 * (i + 1) / max(1, len(ids)), "Updating scores after your profile changes")
+        try:
+            pipeline.evaluate(jid)
+        except Exception as e:
+            audit.log("failure", "evaluation_failed", f"Re-evaluation failed for {jid}: {e}", level="error", entity_type="job", entity_id=jid)
+    db.set_user_setting("scores_outdated_since", None)
+    return len(ids)
+
+
+_slots = threading.BoundedSemaphore(2)   # at most two discovery runs (different users) at once on the small server
+
+
 def run(task=None, trigger: str = "manual") -> dict:
+    if task:
+        task.progress(0.01, "Waiting for a free discovery slot")
+    with _slots:
+        return _run(task, trigger)
+
+
+def _run(task=None, trigger: str = "manual") -> dict:
     run_id = db.execute("INSERT INTO discovery_runs(trigger, status, started_at, user_id) VALUES (?,?,?,?)", (trigger, "running", db.now_iso(), uid()))
-    stats = {"sources": 0, "source_errors": 0, "listed": 0, "skipped_irrelevant": 0, "skipped_old": 0, "new": 0,
-             "duplicates": 0, "qualified": 0, "closed_detected": 0, "rechecked": 0, "errors": []}
+    stats = {"sources": 0, "source_errors": 0, "failed_sources": [], "listed": 0, "skipped_irrelevant": 0, "skipped_old": 0, "new": 0,
+             "duplicates": 0, "qualified": 0, "closed_detected": 0, "rechecked": 0, "rescored": 0, "errors": []}
     audit.log("discovery", "run_started", f"Discovery run started ({trigger})", entity_type="discovery_run", entity_id=run_id)
     try:
         from . import entitlements
         cfg = entitlements.system()["discovery"]
         allowed_types = set(cfg.get("enabled_source_types") or [])
         max_per_run = int(cfg.get("max_jobs_per_run") or MAX_PROCESS_PER_RUN)
-        companies = [c for c in ps.list_companies() if c["enabled"] and c["ats"] in allowed_types]
         profile = ps.active_profile()
         vp = ps.verified_view(profile) if profile else {}
         prefs = ps.get_preferences()
         terms = _role_terms(prefs, vp)
+        user_companies = [c for c in ps.list_companies() if c["enabled"]]
+        plan = [c for c in sources.plan_for_user(prefs, user_companies) if c["ats"] in allowed_types]
+        stats["rescored"] = _reevaluate_outdated(task)
         processed = 0
-        for i, c in enumerate(companies):
+        if not terms:
+            plan = []
+        for i, c in enumerate(plan):
             if task and task.cancelled():
                 break
+            if processed >= max_per_run:
+                break
             if task:
-                task.progress(i / max(1, len(companies)) * 0.8, f"Checking {c['name']} ({c['ats']})")
+                task.progress(0.05 + i / max(1, len(plan)) * 0.8, f"Checking {c['name']} ({i + 1} of {len(plan)})")
             stats["sources"] += 1
-            listings, err = list_source(c)
+            listings, err = list_source(c, terms, prefs)
             if err:
                 stats["source_errors"] += 1
-                stats["errors"].append(f"{c['name']}: {err}")
+                stats["failed_sources"].append({"name": c["name"], "error": err[:160]})
                 audit.log("failure", "source_error", f"Source {c['name']} ({c['ats']}) failed: {err}", level="warning",
-                          entity_type="company", entity_id=c["id"])
+                          entity_type="company", entity_id=c.get("id"))
                 continue
             stats["listed"] += len(listings)
-            seen_ids = {x.get("external_id") for x in listings if x.get("external_id")}
-            # Jobs previously found on this board but no longer listed -> closed.
-            if c["ats"] in ("greenhouse", "lever", "ashby"):
-                for old in db.query("SELECT id, external_id, title FROM jobs WHERE user_id = ? AND source = ? AND company = ? AND page_status = 'active'",
-                                    (uid(), c["ats"], c["name"])):
-                    if old["external_id"] and old["external_id"] not in seen_ids:
-                        db.execute("UPDATE jobs SET page_status = 'closed', page_status_detail = ?, verified_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-                                   ("No longer listed on the company's official job board", db.now_iso(), db.now_iso(), old["id"], uid()))
-                        stats["closed_detected"] += 1
-                        pipeline.evaluate(old["id"])
             for x in listings:
                 if task and task.cancelled():
                     break
@@ -145,7 +241,7 @@ def run(task=None, trigger: str = "manual") -> dict:
                 if not _relevant(x.get("title") or "", terms):
                     stats["skipped_irrelevant"] += 1
                     continue
-                if _too_old(x.get("posted_at"), prefs.get("max_job_age_days", 45)):
+                if _too_old(x.get("posted_at")):
                     stats["skipped_old"] += 1
                     continue
                 try:
@@ -161,62 +257,93 @@ def run(task=None, trigger: str = "manual") -> dict:
                 except Exception as e:
                     stats["errors"].append(f"{x.get('title')}: {e}")
                     audit.log("failure", "processing_error", f"Failed to process '{x.get('title')}': {e}", level="error")
-        # Re-check status of recommended / in-review jobs from other sources before they stay recommended.
+        # Jobs from official boards that are no longer listed are re-checked individually before being marked Closed.
         if not (task and task.cancelled()):
             stale = db.query("SELECT id, source_url FROM jobs WHERE user_id = ? AND status IN ('qualified','shortlisted','needs_review') "
                              "AND source IN ('career_page','greenhouse','lever','ashby') "
                              "AND (verified_at IS NULL OR verified_at < datetime('now','-20 hours')) LIMIT 20", (uid(),))
             for j in stale:
                 if task:
-                    task.progress(0.85, "Re-checking recommended jobs are still open")
+                    task.progress(0.88, "Re-checking recommended jobs are still open")
                 ext = jx.extract_url(j["source_url"])
                 db.execute("UPDATE jobs SET page_status = ?, page_status_detail = ?, verified_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
                            (ext["page_status"], ext["page_status_detail"], db.now_iso(), db.now_iso(), j["id"], uid()))
+                if ext["page_status"] in ("closed", "expired", "not_found"):
+                    stats["closed_detected"] += 1
                 pipeline.evaluate(j["id"])
                 stats["rechecked"] += 1
         status = "cancelled" if task and task.cancelled() else "completed"
         stats["errors"] = stats["errors"][:20]
+        stats["coverage"] = "partial" if stats["source_errors"] else "full"
         db.execute("UPDATE discovery_runs SET status = ?, stats = ?, finished_at = ? WHERE id = ?",
                    (status, db.jdumps(stats), db.now_iso(), run_id))
-        msg = (f"Discovery {status}: {stats['listed']} listed, {stats['new']} new, {stats['duplicates']} duplicates, "
-               f"{stats['qualified']} newly qualifying, {stats['closed_detected']} closed detected")
-        if not companies:
-            msg = "Discovery ran but no sources are enabled. Add target companies in Settings → Sources."
-        audit.log("discovery", "run_finished", msg, entity_type="discovery_run", entity_id=run_id, details=stats, notify=True, link="/app/discover")
+        if not terms:
+            msg = "Discovery needs at least one target role. Add your target roles in Settings → Preferences & Criteria."
+        else:
+            msg = (f"Discovery {status}: {stats['new']} new, {stats['qualified']} recommended, {stats['duplicates']} already known"
+                   + (f"; {stats['source_errors']} source(s) unavailable" if stats["source_errors"] else ""))
+        attention = bool(stats["source_errors"]) or not terms
+        audit.log("discovery", "run_finished", msg, entity_type="discovery_run", entity_id=run_id, details=stats,
+                  notify=attention, link="/app", level="warning" if attention else "info")
         db.set_user_setting("last_discovery", {"at": db.now_iso(), "trigger": trigger, "stats": stats})
         return stats
     except Exception as e:
         db.execute("UPDATE discovery_runs SET status = 'failed', error = ?, finished_at = ? WHERE id = ?", (str(e)[:500], db.now_iso(), run_id))
+        audit.log("failure", "discovery_failed", f"Discovery failed: {str(e)[:200]}. Your existing results were kept.", level="error",
+                  notify=True, link="/app")
         raise
 
 
-# ------------------------------------------------------------------ scheduler
+# ------------------------------------------------------------------ scheduler (every 24 hours)
 _stop = threading.Event()
+INTERVAL = timedelta(hours=24)
 
 
 def get_schedule() -> dict:
-    s = {"enabled": settings.scheduler_enabled, "hour": settings.discovery_hour}
-    s.update(db.get_user_setting("schedule", {}) or {})
+    s = {"enabled": settings.scheduler_enabled, "every_hours": 24}
+    stored = db.get_user_setting("schedule", {}) or {}
+    if "enabled" in stored:
+        s["enabled"] = bool(stored["enabled"]) and settings.scheduler_enabled
+    last = db.get_user_setting("last_scheduled_discovery", None)
+    s["last_run"] = last if last and "T" in str(last) else None
     return s
 
 
-def _scheduler_loop():
+def _due(last) -> bool:
+    if not last or "T" not in str(last):
+        return True  # never ran (older versions stored a plain date)
+    try:
+        t = datetime.fromisoformat(str(last).replace("Z", "+00:00"))
+        t = t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+        return datetime.now(timezone.utc) - t >= INTERVAL
+    except ValueError:
+        return True
+
+
+def scheduler_tick() -> int:
+    """Start a discovery run for every eligible user whose last automatic run was 24+ hours ago."""
     from .. import tasks
+    from . import entitlements
+    if not entitlements.flag("discovery"):
+        return 0
+    started = 0
+    for u in db.query("SELECT * FROM users WHERE status = 'active' AND (profile_completed_at IS NOT NULL OR onboarding_skipped_at IS NOT NULL)"):
+        with as_user(u):
+            if not get_schedule().get("enabled") or not entitlements.effective(u)["entitlements"].get("automation"):
+                continue
+            if not (ps.get_preferences().get("target_roles")):
+                continue
+            if _due(db.get_user_setting("last_scheduled_discovery", None)) and not tasks.running("discovery", u["id"]):
+                db.set_user_setting("last_scheduled_discovery", db.now_iso())
+                tasks.submit("discovery", lambda t: run(t, "scheduled"), label="Scheduled discovery")
+                started += 1
+    return started
+
+
+def _scheduler_loop():
     while not _stop.wait(600):
         try:
-            now = datetime.now()
-            from . import entitlements
-            if not entitlements.flag("discovery"):
-                continue
-            for u in db.query("SELECT * FROM users WHERE status = 'active' AND profile_completed_at IS NOT NULL"):
-                with as_user(u):
-                    sch = get_schedule()
-                    if not sch.get("enabled") or not entitlements.effective(u)["entitlements"].get("automation"):
-                        continue
-                    last = db.get_user_setting("last_scheduled_discovery", None)
-                    if now.hour >= int(sch.get("hour", 7)) and last != now.date().isoformat():
-                        db.set_user_setting("last_scheduled_discovery", now.date().isoformat())
-                        tasks.submit("discovery", lambda t: run(t, "scheduled"), label="Scheduled discovery")
+            scheduler_tick()
         except Exception as e:  # never kill the loop
             try:
                 audit.log("failure", "scheduler_error", f"Scheduler error: {e}", level="error")

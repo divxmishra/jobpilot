@@ -5,12 +5,12 @@ import { upload as uploadFile } from "../api.js";
 // ---------------------------------------------------------------- status badges
 // Consistent labels + icon (status is never communicated by colour alone).
 const STATUS = {
-  new: ["New", "b-info", "info"], needs_review: ["Needs Review", "b-warning", "alert"], qualified: ["Qualified", "b-success", "checkCircle"],
-  near_match: ["Near Match", "b-neutral", "target"], below_threshold: ["Below Threshold", "b-neutral", "xCircle"],
-  not_eligible: ["Not Eligible", "b-danger", "xCircle"], shortlisted: ["Shortlisted", "b-brand", "bookmark"], dismissed: ["Dismissed", "b-neutral", "x"],
-  expired: ["Expired", "b-neutral", "clock"], error: ["Error", "b-danger", "alert"],
-  draft: ["Draft Ready", "b-info", "file"], approved: ["Approved", "b-success", "check"], superseded: ["Superseded", "b-neutral", "layers"],
-  prepared: ["Prepared", "b-info", "briefcase"], applied: ["Applied (user-confirmed)", "b-brand", "check"], interview: ["Interview", "b-success", "users"],
+  new: ["Pending Verification", "b-warning", "help"], needs_review: ["Pending Verification", "b-warning", "alert"], qualified: ["Recommended", "b-success", "checkCircle"],
+  near_match: ["Near Match", "b-neutral", "target"], below_threshold: ["Near Match", "b-neutral", "target"],
+  not_eligible: ["Rejected / Not Eligible", "b-danger", "xCircle"], shortlisted: ["Shortlisted", "b-brand", "bookmark"], dismissed: ["Dismissed", "b-neutral", "x"],
+  expired: ["Closed", "b-neutral", "clock"], stale: ["Older than 7 days", "b-neutral", "clock"], error: ["Error", "b-danger", "alert"],
+  draft: ["Awaiting Review", "b-warning", "file"], approved: ["Approved", "b-success", "check"], superseded: ["Previous version", "b-neutral", "layers"],
+  prepared: ["Application Started", "b-info", "briefcase"], applied: ["Applied", "b-brand", "check"], assessment: ["Assessment", "b-info", "file"], interview: ["Interview", "b-success", "users"],
   offer: ["Offer", "b-success", "checkCircle"], rejected: ["Rejected", "b-danger", "xCircle"], withdrawn: ["Withdrawn", "b-neutral", "x"],
   pass: ["Passed", "b-success", "check"], fail: ["Failed", "b-danger", "xCircle"], needs_verification: ["Needs verification", "b-warning", "help"],
   warning: ["Warning", "b-accent", "alert"], unknown: ["Not stated", "b-neutral", "help"], info: ["Info", "b-info", "info"],
@@ -26,12 +26,28 @@ export function badge(status, labelOverride) {
   return h("span", { class: `badge ${cls}` }, icon(ic, 12), labelOverride || label);
 }
 
-export function scoreRing(score, { size = "", threshold = 85, label = "match" } = {}) {
+export function scoreRing(score, { size = "", threshold = 65, label = "match" } = {}) {
   const s = score ?? 0;
   const color = score === null || score === undefined ? "var(--text-3)" : s >= threshold ? "var(--success)" : s >= threshold - 10 ? "var(--warning)" : "var(--danger)";
   const el = h("div", { class: `ring ${size}`, role: "img", "aria-label": score == null ? `No ${label} score` : `${s}% ${label}` }, h("span", null, score == null ? "—" : `${s}%`));
   el.style.setProperty("--p", s); el.style.setProperty("--c", color);
   return el;
+}
+
+/** Match score out of 10 with a simple label (spec 7.3). Scores are stored as 0–100. */
+export function score10(score) { return score == null ? null : Math.floor(score) / 10; }
+export function scoreLabel(score) {
+  if (score == null) return "Not scored";
+  if (score >= 80) return "Strong match";
+  if (score >= 65) return "Good match";
+  if (score >= 50) return "Partial match";
+  return "Weak match";
+}
+export function scorePill(score, { big = false } = {}) {
+  const s = score10(score);
+  const cls = score == null ? "sp-none" : score >= 80 ? "sp-strong" : score >= 65 ? "sp-good" : score >= 50 ? "sp-partial" : "sp-weak";
+  return h("div", { class: `score-pill ${cls} ${big ? "big" : ""}`, role: "img", "aria-label": s == null ? "Not scored" : `${s.toFixed(1)} out of 10, ${scoreLabel(score)}` },
+    h("span", { class: "sp-num" }, s == null ? "—" : s.toFixed(1)), h("span", { class: "sp-den" }, "/10"));
 }
 
 export function meter(value, max = 100, kind = "") {
@@ -194,12 +210,12 @@ const MODE = { remote: "Remote", hybrid: "Hybrid", onsite: "On-site", unknown: "
 export function jobNextAction(j) {
   return {
     qualified: "Review evidence, then shortlist", shortlisted: "Generate a tailored resume", needs_review: "Verify flagged requirements",
-    near_match: "Below threshold — not recommended", new: "Waiting for evaluation", expired: "Posting closed — no action",
+    near_match: "Below 6.5/10 — not recommended", new: "Waiting for evaluation", expired: "Posting closed — no action",
     not_eligible: "Failed a hard requirement", below_threshold: "Not a match", dismissed: "Dismissed by you",
   }[j.status] || "Open details";
 }
 
-export function jobCard(j, { threshold = 85, navigate, actions } = {}) {
+export function jobCard(j, { threshold = 65, navigate, actions } = {}) {
   const open = (e) => { e.preventDefault(); navigate(`/app/jobs/${j.id}`); };
   const dupCount = (j.alt_urls || []).length;
   return h("article", { class: "card job-card", "aria-labelledby": `jt-${j.id}` },
@@ -216,7 +232,7 @@ export function jobCard(j, { threshold = 85, navigate, actions } = {}) {
         j.verified_at ? h("span", { title: "Last time JobPilot checked the posting" }, icon("check", 14), `Verified ${fmt.ago(j.verified_at)}`) : null,
         j.salary_text ? h("span", null, icon("rupee", 14), j.salary_text) : null,
         h("span", null, icon("globe", 14), `Source: ${j.source}`))),
-    h("div", { class: "side" }, scoreRing(j.match_score, { threshold }), h("span", { class: "xs muted" }, "resume match")),
+    h("div", { class: "side" }, scorePill(j.match_score), h("span", { class: "xs muted" }, scoreLabel(j.match_score))),
     h("div", { class: "actions" }, h("span", { class: "next-action" }, icon("chevronRight", 14), "Next: ", jobNextAction(j)),
       h("span", { class: "grow" }),
       j.source_url ? h("a", { class: "btn btn-sm btn-ghost", href: j.source_url, target: "_blank", rel: "noopener noreferrer" }, icon("external", 14), "Source") : null,
@@ -234,16 +250,16 @@ export function gatesList(gates, { onConfirm } = {}) {
     g.result === "needs_verification" && onConfirm ? h("button", { class: "btn btn-sm", onclick: (e) => onConfirm(g, e.currentTarget) }, "I meet this") : h("span"))));
 }
 
-export function scoreBreakdown(match, threshold = 85) {
+export function scoreBreakdown(match, threshold = 65) {
   if (!match) return h("p", { class: "muted" }, "Not scored yet.");
   const rows = match.components.map((c) => h("div", { class: "bd-row" },
     h("div", null, h("div", { style: { fontWeight: 600 } }, c.label), h("div", { class: "xs muted" }, c.detail)),
     c.applicable ? meter(c.points, c.weight, c.points / c.weight >= 0.85 ? "ok" : c.points / c.weight >= 0.5 ? "warn" : "bad") : h("span", { class: "xs muted" }, "not applicable"),
     h("span", { class: "pts" }, c.applicable ? `${c.points} / ${c.weight}` : "n/a")));
   return h("div", { class: "stack" },
-    h("div", { class: "row" }, scoreRing(match.score, { size: "lg", threshold }),
-      h("div", null, h("div", { style: { fontWeight: 650, fontSize: "16px" } }, `${match.score}% resume-to-JD match`),
-        h("div", { class: "small text-2" }, `Threshold ${threshold}% · confidence ${match.confidence} · rubric ${match.rubric_version}`),
+    h("div", { class: "row" }, scorePill(match.score, { big: true }),
+      h("div", null, h("div", { style: { fontWeight: 650, fontSize: "16px" } }, `${(Math.floor(match.score) / 10).toFixed(1)}/10 · ${scoreLabel(match.score)}`),
+        h("div", { class: "small text-2" }, `Minimum for recommendation 6.5/10 · confidence ${match.confidence} · rubric ${match.rubric_version}`),
         h("div", { class: "xs muted" }, "Score uses only your verified profile facts and is never rounded up. Weights of non-applicable components are excluded."))),
     h("div", { class: "breakdown" }, rows),
     match.uncertainties?.length ? callout("warn", h("div", null, h("strong", null, "Uncertainty"), h("ul", { class: "evidence-list" }, match.uncertainties.map((u) => h("li", null, u))))) : null);

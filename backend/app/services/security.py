@@ -123,7 +123,7 @@ COMMON = {
 }
 
 
-def password_problems(pw: str, email: str = "", name: str = "") -> list[str]:
+def password_problems(pw: str, email: str = "", name: str = "", *, check_breach: bool = True) -> list[str]:
     """Return human-readable unmet requirements (empty list = acceptable). Same rules as the frontend."""
     pw = pw or ""
     missing = []
@@ -144,7 +144,7 @@ def password_problems(pw: str, email: str = "", name: str = "") -> list[str]:
     low = pw.lower()
     if low in COMMON:
         return ["This password is too common. Choose something less predictable."]
-    if breached(pw):
+    if check_breach and breached(pw):
         return ["This password has appeared in a known data breach. Choose a different one."]
     return []
 

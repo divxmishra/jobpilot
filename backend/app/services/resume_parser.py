@@ -76,14 +76,22 @@ def extract_text(filename: str, data: bytes) -> str:
             reader = PdfReader(io.BytesIO(data))
             if reader.is_encrypted:
                 raise ParseError("The PDF is password-protected. Please upload an unprotected copy.")
+            if len(reader.pages) > MAX_PDF_PAGES:
+                raise ParseError(f"The PDF has {len(reader.pages)} pages. Please upload a resume of at most {MAX_PDF_PAGES} pages.")
             text = "\n".join((p.extract_text() or "") for p in reader.pages)
         except ParseError:
             raise
         except Exception as e:  # pypdf raises many types
             raise ParseError(f"Could not read the PDF ({type(e).__name__}).") from e
         if len(text.strip()) < 30:
-            raise ParseError("No selectable text found in this PDF (it may be a scanned image). "
-                             "OCR is not supported in V1 — please upload a text-based PDF or a DOCX.")
+            # Scanned/image PDF: OCR (self-hosted Tesseract) only when there is no selectable text.
+            from . import ocr
+            try:
+                text = ocr.pdf_text(data)
+            except ocr.OcrError as e:
+                raise ParseError(f"This looks like a scanned PDF. {e} You can enter your details manually instead.") from e
+            if len(text.strip()) < 30:
+                raise ParseError("No readable text was found in this scanned PDF. You can enter your details manually instead.")
         return clean_text(text)
     if name.endswith(".docx"):
         if not data.startswith(b"PK"):
@@ -105,7 +113,59 @@ def extract_text(filename: str, data: bytes) -> str:
         if len(text.strip()) < 30:
             raise ParseError("The DOCX appears to be empty.")
         return clean_text(text)
-    raise ParseError("Unsupported file type. Please upload a PDF or DOCX.")
+    if name.endswith(IMAGE_EXTS):
+        if not _image_magic_ok(name, data):
+            raise ParseError("The file does not look like a valid image.")
+        from . import ocr
+        try:
+            text = ocr.image_text(data)
+        except ocr.OcrError as e:
+            raise ParseError(f"{e} You can enter your details manually instead.") from e
+        if len(text.strip()) < 30:
+            raise ParseError("No readable text was found in this image. Try a clearer photo or scan, or enter your details manually.")
+        return clean_text(text)
+    raise ParseError("Unsupported file type. Please upload a PDF, DOCX, JPG, PNG or WEBP file.")
+
+
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+MAX_PDF_PAGES = 10
+
+
+def validate_file(filename: str, data: bytes) -> None:
+    """Reject files that are not what they claim to be (checked before anything is stored)."""
+    name = (filename or "").lower()
+    if name.endswith(".pdf"):
+        if not data.startswith(b"%PDF"):
+            raise ParseError("The file does not look like a valid PDF.")
+        from pypdf import PdfReader
+        try:
+            reader = PdfReader(io.BytesIO(data))
+            if reader.is_encrypted:
+                raise ParseError("The PDF is password-protected. Please upload an unprotected copy.")
+            if len(reader.pages) > MAX_PDF_PAGES:
+                raise ParseError(f"The PDF has {len(reader.pages)} pages. Please upload a resume of at most {MAX_PDF_PAGES} pages.")
+        except ParseError:
+            raise
+        except Exception as e:
+            raise ParseError(f"Could not read the PDF ({type(e).__name__}).") from e
+    elif name.endswith(".docx"):
+        if not data.startswith(b"PK"):
+            raise ParseError("The file does not look like a valid DOCX.")
+    elif name.endswith(IMAGE_EXTS):
+        if not _image_magic_ok(name, data):
+            raise ParseError("The file does not look like a valid image.")
+    else:
+        raise ParseError("Unsupported file type. Please upload a PDF, DOCX, JPG, PNG or WEBP file.")
+
+
+def _image_magic_ok(name: str, data: bytes) -> bool:
+    if name.endswith((".jpg", ".jpeg")):
+        return data.startswith(b"\xff\xd8\xff")
+    if name.endswith(".png"):
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if name.endswith(".webp"):
+        return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
 
 
 def _heading_key(line: str) -> str | None:

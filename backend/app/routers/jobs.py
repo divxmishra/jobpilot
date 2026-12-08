@@ -16,18 +16,28 @@ from ..services import profile_service as ps
 
 router = APIRouter(prefix="/api", tags=["jobs"])
 
+# Approved categories (spec Part 9). Internal status keys are unchanged for compatibility.
 VIEWS = {
-    "recommended": "status IN ('qualified','shortlisted')",
-    "shortlisted": "status = 'shortlisted'",
-    "near_match": "status = 'near_match'",
-    "needs_review": "status IN ('needs_review','new')",
-    "rejected": "status IN ('not_eligible','below_threshold','dismissed')",
-    "expired": "status = 'expired'",
+    "recommended": "status IN ('qualified','shortlisted') AND posted_at IS NOT NULL",
+    "recommended_undated": "status IN ('qualified','shortlisted') AND posted_at IS NULL",   # "Posting date unknown"
+    "pending": "status IN ('needs_review','new')",
+    "near_match": "status IN ('near_match','below_threshold')",
+    "rejected": "status = 'not_eligible'",
+    "shortlisted": "status = 'shortlisted'",           # "Saved"
+    "dismissed": "status = 'dismissed'",
+    "closed": "status = 'expired'",
+    "older": "status = 'stale'",
+    "error": "status = 'error'",
     "all": "1=1",
 }
-SORTS = {"match": "COALESCE(match_score, -1) DESC, created_at DESC", "posted": "COALESCE(posted_at, '') DESC, created_at DESC",
+VIEW_ALIASES = {"needs_review": "pending", "expired": "closed", "saved": "shortlisted"}
+# Primary ranking = match score; ties: verified company & working link, verified fresher eligibility (when the user is a
+# fresher), newest verified posting date; then the user's role priority (ordering only, never part of the score).
+RANKING = ("COALESCE(match_score, -1) DESC, (page_status = 'active' AND COALESCE(apply_url, source_url) IS NOT NULL) DESC, "
+           "(fresher_ok * {fresher}) DESC, COALESCE(posted_at, '') DESC, role_rank ASC, created_at DESC")
+SORTS = {"match": RANKING, "posted": "COALESCE(posted_at, '') DESC, created_at DESC",
          "company": "company COLLATE NOCASE ASC", "newest": "created_at DESC", "salary": "COALESCE(salary_max, -1) DESC"}
-LIST_COLS = ("id, company, title, location, work_mode, employment_type, seniority, salary_text, salary_max, salary_currency, "
+LIST_COLS = ("id, company, title, location, work_mode, employment_type, seniority, salary_text, salary_max, salary_currency, role_rank, fresher_ok, "
              "posted_at, verified_at, source, source_url, apply_url, alt_urls, page_status, match_score, eligibility_result, "
              "status, decision, decision_reason, extraction_complete, created_at, updated_at")
 
@@ -59,8 +69,10 @@ class GateConfirm(BaseModel):
 def list_jobs(view: str = "recommended", q: str = "", source: str = "", work_mode: str = "", employment_type: str = "",
               location: str = "", min_salary: float | None = None, posted_within: int | None = None, max_experience: float | None = None,
               sort: str = "match", page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100)):
+    view = VIEW_ALIASES.get(view, view)
     if view not in VIEWS:
         raise HTTPException(422, f"Unknown view '{view}'")
+    prefs = ps.get_preferences()
     where, params = [VIEWS[view], "user_id = ?"], [uid()]
     if q:
         where.append("(title LIKE ? OR company LIKE ? OR description LIKE ?)")
@@ -84,15 +96,77 @@ def list_jobs(view: str = "recommended", q: str = "", source: str = "", work_mod
         params.append(max_experience)
     w = " AND ".join(where)
     total = db.query_one(f"SELECT COUNT(*) n FROM jobs WHERE {w}", params)["n"]
-    rows = db.query(f"SELECT {LIST_COLS} FROM jobs WHERE {w} ORDER BY {SORTS.get(sort, SORTS['match'])} LIMIT ? OFFSET ?",
+    order = SORTS.get(sort, SORTS["match"]).replace("{fresher}", "1" if prefs.get("fresher") else "0")
+    rows = db.query(f"SELECT {LIST_COLS} FROM jobs WHERE {w} ORDER BY {order} LIMIT ? OFFSET ?",
                     params + [page_size, (page - 1) * page_size])
     for r in rows:
         r["alt_urls"] = db.jloads(r["alt_urls"], [])
         r["status_label"] = pipeline.STATUS_LABELS.get(r["status"], r["status"])
+        r["score10"] = None if r["match_score"] is None else round(r["match_score"] / 10, 1)
     counts = {k: db.query_one(f"SELECT COUNT(*) n FROM jobs WHERE {v} AND user_id = ?", (uid(),))["n"] for k, v in VIEWS.items()}
     sources = [r["source"] for r in db.query("SELECT DISTINCT source FROM jobs WHERE user_id = ? ORDER BY source", (uid(),))]
     return {"items": rows, "total": total, "page": page, "page_size": page_size, "counts": counts, "sources": sources,
-            "threshold": ps.get_preferences()["match_threshold"]}
+            "threshold": 65, "has_more": page * page_size < total}
+
+
+class AnalyzeText(BaseModel):
+    description: str = Field(min_length=200, max_length=60000)
+    title: str | None = Field(default=None, max_length=200)
+    company: str | None = Field(default=None, max_length=200)
+    url: str | None = Field(default=None, max_length=2000)
+
+
+class SaveAnalyzed(BaseModel):
+    url: str | None = Field(default=None, max_length=2000)
+    description: str | None = Field(default=None, max_length=60000)
+    title: str | None = Field(default=None, max_length=200)
+    company: str | None = Field(default=None, max_length=200)
+
+
+def _check_url(url: str | None) -> str | None:
+    url = (url or "").strip() or None
+    if url and not url.lower().startswith(("http://", "https://")):
+        raise HTTPException(422, "Please enter a full URL starting with http:// or https://")
+    return url
+
+
+@router.post("/jobs/analyze")
+def analyze_url(body: UrlIn):
+    """Paste Job URL: analyse only. Nothing is saved until the user chooses Save."""
+    url = _check_url(body.url)
+    tracking.event("job_search", feature="jobs", meta={"source": "analyze_url"})
+    ext = job_extract.extract_url(url)
+    out = pipeline.analyze(ext)
+    out["url"] = url
+    return out
+
+
+@router.post("/jobs/analyze-text")
+def analyze_text(body: AnalyzeText):
+    """Fallback when a page can't be read: analyse a pasted job description (only what the user pasted)."""
+    url = _check_url(body.url)
+    ext = job_extract.from_manual({"title": body.title or "Untitled role", "company": body.company or "", "url": url,
+                                   "description": body.description, "location": None})
+    out = pipeline.analyze(ext)
+    out["url"] = url
+    return out
+
+
+@router.post("/jobs/save-analyzed")
+def save_analyzed(body: SaveAnalyzed):
+    """User chose Save after analysing. The job lands in its real category; it is Recommended only if it qualifies.
+    Never added to Applications."""
+    url = _check_url(body.url)
+    if body.description and len(body.description.strip()) >= 200:
+        ext = job_extract.from_manual({"title": body.title or "Untitled role", "company": body.company or "", "url": url,
+                                       "description": body.description, "location": None})
+    elif url:
+        ext = job_extract.extract_url(url)
+    else:
+        raise HTTPException(422, "Provide the job URL or the pasted description.")
+    job, dup = pipeline.ingest(ext, trigger="paste URL (saved by user)")
+    job = pipeline.evaluate(job["id"])
+    return {"job": job, "duplicate": dup, "recommended": job["status"] in ("qualified", "shortlisted")}
 
 
 @router.post("/jobs/url")

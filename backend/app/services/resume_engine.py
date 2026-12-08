@@ -520,7 +520,7 @@ def get_resume(rid: int) -> dict | None:
 
 
 def list_resumes(job_id: str | None = None) -> list[dict]:
-    sql = ("SELECT r.id, r.job_id, r.version, r.status, r.ats_score, r.page_count, r.edited, r.created_at, r.approved_at, "
+    sql = ("SELECT r.id, r.job_id, r.version, r.status, r.ats_score, r.page_count, r.edited, r.created_at, r.approved_at, r.name, "
            "r.consistency, j.title, j.company FROM resumes r JOIN jobs j ON j.id = r.job_id WHERE r.user_id = ?")
     params: tuple = (uid(),)
     if job_id:
@@ -529,7 +529,12 @@ def list_resumes(job_id: str | None = None) -> list[dict]:
     rows = db.query(sql + " ORDER BY r.created_at DESC, r.id DESC", params)
     for r in rows:
         r["truthful"] = db.jloads(r.pop("consistency"), {}).get("ok", False)
+        r["status_label"] = RESUME_STATUS.get(r["status"], r["status"])
+        r["display_name"] = r["name"] or f"{r['title']} — {r['company']} (v{r['version']})"
     return rows
+
+
+RESUME_STATUS = {"draft": "Awaiting Review", "approved": "Approved", "superseded": "Previous version"}
 
 
 # ------------------------------------------------------------------ draft application answers

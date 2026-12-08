@@ -515,5 +515,49 @@ async function settings(ctx) {
       W ? h("div", null, runBtn) : null))));
 }
 
-export const PAGES = { overview, users, activity, subscriptions, revenue, plans, trials, limits, analytics, health, ai, sources, announcements, support, audit, security, settings };
+// ---------------------------------------------------------------- statistics (spec 19.1) — counts only, no private content
+async function stats(ctx) {
+  let days = Number(ctx.query.get("days") || 30);
+  const paint = async () => {
+    mount(ctx.root, loading(4));
+    const s = await get(`/api/admin/stats?days=${days}`);
+    if (!ctx.isCurrent()) return;
+    const range = h("select", { "aria-label": "Period" }, [[7, "Last 7 days"], [30, "Last 30 days"], [90, "Last 90 days"], [365, "Last 12 months"], [3650, "All time"]]
+      .map(([v, l]) => h("option", { value: v, selected: v === days }, l)));
+    range.addEventListener("change", () => { days = Number(range.value); history.replaceState({}, "", `/admin/stats?days=${days}`); paint(); });
+    const tile = (label, v, hint) => h("div", { class: "card stat" }, h("span", { class: "label" }, label), h("span", { class: "value" }, num(v)), hint ? h("span", { class: "hint" }, hint) : null);
+    const group = (title, tiles) => h("section", { class: "stack" }, h("h2", { class: "h3" }, title), h("div", { class: "grid grid-4" }, tiles));
+    const mb = (b) => (b == null ? "—" : `${(b / 1048576).toFixed(1)} MB`);
+    const chart = (title, rows, key, valueLabel) => barChart({ title, valueLabel, data: rows.map((r) => ({ label: r.k || r.day, value: r[key] ?? r.n ?? 0 })) });
+    const i = s.infrastructure;
+    mount(ctx.root,
+      head("Statistics", "Live counts from JobPilot's own records. No passwords, tokens, resumes, notes or documents are shown.", [range]),
+      h("div", { class: "stack" },
+        group("Users", [tile("Registered users", s.users.total), tile("New in period", s.users.new_in_range), tile("Active in period", s.users.active_in_range),
+          tile("Daily / weekly / monthly active", `${s.users.dau} / ${s.users.wau} / ${s.users.mau}`, s.users.definition)]),
+        group("Job discovery", [tile("Discovery runs", s.discovery.runs, `${s.discovery.succeeded} succeeded · ${s.discovery.failed} failed`), tile("Source failures", s.discovery.source_failures),
+          tile("Jobs discovered", s.discovery.jobs_discovered, `${s.discovery.jobs_verified} verified open`), tile("Pending verification / ineligible", `${s.discovery.pending_verification} / ${s.discovery.rejected_ineligible}`)]),
+        group("Applications", [tile("Tracked", s.applications.tracked), tile("Started / submitted", `${s.applications.started} / ${s.applications.submitted}`),
+          tile("Interviews / offers", `${s.applications.interviews} / ${s.applications.offers}`), tile("Rejections", s.applications.rejections)]),
+        group("Documents", [tile("Uploaded", s.documents.uploaded), tile("Tailored resumes generated", s.documents.tailored_generated),
+          tile("Awaiting review", s.documents.awaiting_review), tile("Processing failures", s.documents.processing_failures)]),
+        group("AI", [tile("AI requests", s.ai.requests), tile("Failed requests", s.ai.failed_requests), tile("Provider fallbacks", s.ai.provider_fallbacks),
+          tile("Deterministic fallbacks", s.ai.deterministic_fallbacks, s.ai.quota_note)]),
+        s.ai.by_provider.length ? card("AI by provider", dataTable({ rows: s.ai.by_provider, columns: [{ key: "provider", label: "Provider" }, { key: "ok_calls", label: "Successful" },
+          { key: "failed_calls", label: "Failed" }, { key: "cached_calls", label: "Cached" }, { key: "tokens", label: "Tokens" }] })) : null,
+        group("Infrastructure", [tile("Database size", mb(i.database_bytes), i.database === "ok" ? "Healthy" : "Problem"), tile("Data on disk", mb(i.data_dir_bytes),
+          i.persistent_storage ? "Persistent disk" : "Ephemeral disk — relies on backups"),
+          tile("Backups", i.backup_configured ? (i.backup_encrypted ? "Configured · encrypted" : "Configured · NOT encrypted") : "Not configured", `${i.failed_backups} failed in period`),
+          tile("Last successful backup", i.last_successful_backup ? fmt.dateTime(i.last_successful_backup) : "None", `Uptime ${Math.round(i.uptime_seconds / 3600)} h`)]),
+        h("div", { class: "grid grid-2" }, chart("Registrations per day", s.users.registrations, "n", "Users"), chart("Active users per day", s.usage.daily, "users", "Users")),
+        h("div", { class: "grid grid-2" }, chart("Weekly active users", s.usage.weekly, "users", "Users"), chart("Monthly active users", s.usage.monthly, "users", "Users")),
+        card("Platform activity by user", dataTable({ rows: s.per_user, sortKey: "actions", sortDir: "desc", onRow: (r) => ctx.navigate(`/admin/users/${r.id}`),
+          columns: [{ key: "email", label: "User" }, { key: "role", label: "Role" }, { key: "status", label: "Status" }, { key: "actions", label: "Actions (period)" },
+            { key: "discovery_runs", label: "Discovery runs" }, { key: "jobs", label: "Jobs" }, { key: "applications", label: "Applications" },
+            { key: "last_login_at", label: "Last sign-in", render: (r) => r.last_login_at ? fmt.date(r.last_login_at) : "—" }] }))));
+  };
+  await paint();
+}
+
+export const PAGES = { stats, overview, users, activity, subscriptions, revenue, plans, trials, limits, analytics, health, ai, sources, announcements, support, audit, security, settings };
 void api; void clear;

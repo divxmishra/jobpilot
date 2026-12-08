@@ -14,9 +14,12 @@ JOB_COLUMNS = ["company", "title", "location", "work_mode", "employment_type", "
                "salary_max", "salary_currency", "posted_at", "source", "source_url", "apply_url", "external_id",
                "description", "extracted_at", "page_status", "page_status_detail", "extraction_complete"]
 
-STATUS_LABELS = {"new": "New", "needs_review": "Needs Review", "qualified": "Qualified", "near_match": "Near Match",
-                 "below_threshold": "Below Threshold", "not_eligible": "Not Eligible", "shortlisted": "Shortlisted",
-                 "dismissed": "Dismissed", "expired": "Expired", "error": "Error"}
+# Internal keys are kept for compatibility; labels follow the approved categories.
+STATUS_LABELS = {"new": "Pending Verification", "needs_review": "Pending Verification", "qualified": "Recommended",
+                 "near_match": "Near Match", "below_threshold": "Near Match", "not_eligible": "Rejected / Not Eligible",
+                 "shortlisted": "Shortlisted", "dismissed": "Dismissed", "expired": "Closed", "stale": "Older than 7 days",
+                 "error": "Error"}
+NOTIFY_SCORE = 80.0   # in-app notification for new matches of 8+/10
 
 
 def _norm(s: str | None) -> str:
@@ -53,7 +56,11 @@ def find_duplicate(job: dict) -> dict | None:
         if r:
             return r
     if job.get("company") and job.get("title"):
-        return db.query_one("SELECT id FROM jobs WHERE dedupe_key = ? AND user_id = ?", (dedupe_key(job), uid()))
+        for r in db.query("SELECT id, source, external_id FROM jobs WHERE dedupe_key = ? AND user_id = ?", (dedupe_key(job), uid())):
+            # Same company/title/location but two distinct vacancy IDs on the same board = two real openings.
+            if job.get("external_id") and r["external_id"] and r["source"] == job.get("source") and r["external_id"] != job["external_id"]:
+                continue
+            return {"id": r["id"]}
     return None
 
 
@@ -69,6 +76,14 @@ def ingest(extracted: dict, *, trigger: str) -> tuple[dict, bool]:
                 alts.append(u)
                 changed = True
         fields = {"alt_urls": db.jdumps(alts), "updated_at": db.now_iso()}
+        # A dismissed vacancy comes back only when it is genuinely reposted with a newer original posting date.
+        newer = extracted.get("posted_at") and existing.get("posted_at") and extracted["posted_at"][:10] > existing["posted_at"][:10]
+        if newer:
+            fields["posted_at"] = extracted["posted_at"]
+            if existing.get("decision") == "dismissed":
+                fields["decision"] = None
+                audit.log("discovery", "reposted", f"'{existing['title']}' at {existing['company']} was reposted on "
+                          f"{extracted['posted_at'][:10]}; it is shown again", entity_type="job", entity_id=existing["id"])
         # Refresh validation status from the newest check.
         if extracted.get("page_status") and extracted["page_status"] != "unknown":
             fields.update(page_status=extracted["page_status"], page_status_detail=extracted.get("page_status_detail"),
@@ -95,6 +110,34 @@ def ingest(extracted: dict, *, trigger: str) -> tuple[dict, bool]:
     return get_job(jid), False
 
 
+def role_rank(title: str | None, prefs: dict) -> int:
+    """Position of the closest target role in the user's role priorities (1 = highest). Ordering only."""
+    pri = prefs.get("role_priorities") or {}
+    if not pri or not title:
+        return 99
+    tt = set(re.findall(r"[a-z0-9+#]+", title.lower()))
+    best, rank = 0.0, 99
+    for role, n in pri.items():
+        rt = set(re.findall(r"[a-z0-9+#]+", role.lower()))
+        ov = len(tt & rt) / len(rt) if rt else 0
+        if ov > best or (ov == best and ov > 0 and n < rank):
+            best, rank = ov, n
+    return rank if best >= 0.5 else 99
+
+
+def assess(job: dict, profile: dict, user_confirmations: dict | None = None) -> dict:
+    """Pure evaluation of a job dict (nothing stored). Used for saved jobs and for 'Paste Job URL' previews."""
+    vp = ps.verified_view(profile)
+    prefs = ps.get_preferences()
+    custom_terms = [s["name"] for s in vp.get("skills", [])]
+    req = rq.parse_requirements(job, custom_terms)
+    req = ai.refine_requirements(job, req)  # optional, consent- and budget-gated; falls back to deterministic
+    elig = evaluation.evaluate_gates(job, req, vp, prefs, user_confirmations or {})
+    match = evaluation.compute_match(job, req, vp, prefs)
+    status, reason = evaluation.decide(job, elig, match, prefs)
+    return {"requirements": req, "eligibility": elig, "match": match, "status": status, "reason": reason, "prefs": prefs}
+
+
 def evaluate(job_id: str) -> dict:
     job = get_job(job_id)
     if not job:
@@ -102,16 +145,10 @@ def evaluate(job_id: str) -> dict:
     profile = ps.active_profile()
     if not profile:
         db.execute("UPDATE jobs SET status = 'new', decision_reason = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-                   ("Waiting for a verified profile before evaluation", db.now_iso(), job_id, uid()))
+                   ("Waiting for a confirmed profile before evaluation", db.now_iso(), job_id, uid()))
         return get_job(job_id)
-    vp = ps.verified_view(profile)
-    prefs = ps.get_preferences()
-    custom_terms = [s["name"] for s in vp.get("skills", [])]
-    req = rq.parse_requirements(job, custom_terms)
-    req = ai.refine_requirements(job, req)  # optional, consent- and budget-gated; falls back to deterministic
-    elig = evaluation.evaluate_gates(job, req, vp, prefs, job["user_confirmations"])
-    match = evaluation.compute_match(job, req, vp, prefs)
-    status, reason = evaluation.decide(job, elig, match, prefs)
+    a = assess(job, profile, job["user_confirmations"])
+    req, elig, match, status, reason, prefs = a["requirements"], a["eligibility"], a["match"], a["status"], a["reason"], a["prefs"]
     if job.get("decision") == "dismissed":
         status = "dismissed"
     elif job.get("decision") == "shortlisted":
@@ -124,15 +161,16 @@ def evaluate(job_id: str) -> dict:
                       level="warning", entity_type="job", entity_id=job_id, notify=True, link=f"/app/jobs/{job_id}")
     db.execute(
         "UPDATE jobs SET requirements = ?, eligibility = ?, eligibility_result = ?, match = ?, match_score = ?, status = ?, "
-        "decision_reason = ?, profile_version_id = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+        "decision_reason = ?, profile_version_id = ?, role_rank = ?, fresher_ok = ?, updated_at = ? WHERE id = ? AND user_id = ?",
         (db.jdumps(req), db.jdumps(elig), elig["result"], db.jdumps(match), match["score"], status, reason,
-         profile["id"], db.now_iso(), job_id, uid()))
+         profile["id"], role_rank(job.get("title"), prefs), int(bool((req.get("experience") or {}).get("fresher_ok"))),
+         db.now_iso(), job_id, uid()))
     audit.log("scoring", "job_evaluated",
               f"'{job['title']}' at {job['company']}: eligibility {elig['result']}, match {match['score']}% "
               f"({match['confidence']} confidence) → {STATUS_LABELS[status]}",
               entity_type="job", entity_id=job_id, source_ref=job["source_url"],
               details={"rubric": match["rubric_version"], "profile_version": profile["version"], "reason": reason},
-              notify=status == "qualified" and job["status"] != "qualified", link=f"/app/jobs/{job_id}")
+              notify=status == "qualified" and job["status"] != "qualified" and match["score"] >= NOTIFY_SCORE, link=f"/app?job={job_id}")
     j = get_job(job_id)
     write_job_files(j, profile["version"])
     return j
@@ -181,6 +219,27 @@ def render_report(job: dict, profile_version: int | None) -> str:
     if m.get("uncertainties"):
         L += ["", "## Uncertainty"] + [f"- {u}" for u in m["uncertainties"]]
     return "\n".join(L) + "\n"
+
+
+def analyze(ext: dict) -> dict:
+    """Analyse an extracted posting WITHOUT saving it (Paste Job URL preview)."""
+    profile = ps.active_profile()
+    desc = (ext.get("description") or "").strip()
+    out = {"job": {k: ext.get(k) for k in JOB_COLUMNS if k != "description"}, "description_chars": len(desc),
+           "missing_fields": ext.get("missing_fields") or []}
+    if len(desc) < 200:
+        out.update(needs_description=True,
+                   message="We couldn't read enough of the job description from this page. Paste the job description to analyse it.")
+        return out
+    if not profile:
+        out.update(needs_profile=True, message="Confirm your profile first so the job can be compared with it.")
+        return out
+    a = assess(ext, profile)
+    m = a["match"]
+    out.update(status=a["status"], status_label=STATUS_LABELS[a["status"]], reason=a["reason"], score=m["score"],
+               score10=round(m["score"] / 10, 1), eligibility=a["eligibility"], match=m,
+               recommendable=a["status"] == "qualified", ai_used=(a["requirements"].get("method") or "").startswith("ai"))
+    return out
 
 
 def process_url(url: str, trigger: str = "manual URL") -> tuple[dict, bool]:

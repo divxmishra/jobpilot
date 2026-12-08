@@ -31,7 +31,9 @@ export async function api(path, opts = {}) {
   const ct = res.headers.get("content-type") || "";
   const data = ct.includes("application/json") ? await res.json().catch(() => null) : await res.text();
   if (!res.ok) {
-    const msg = (data && data.detail) ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) : `Request failed (${res.status})`;
+    const det = data && data.detail;
+    const msg = det ? (typeof det === "string" ? det : det.message || (Array.isArray(det) ? det.map((x) => x.msg).filter(Boolean).join("; ") : "") || "Request failed")
+      : `Request failed (${res.status})`;
     if (res.status === 402) onLimit(data);
     throw new ApiError(res.status, msg, data);
   }
