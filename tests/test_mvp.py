@@ -517,3 +517,11 @@ def test_hybrid_search_keywords_plus_ai_and_low_scores_not_saved(fresh, monkeypa
 def test_classify_titles_is_safe_without_ai(app_env):
     from app.services import ai
     assert ai.classify_titles(["Backend Engineer"], ["API Developer"]) == {}     # no keys -> keyword search only
+
+
+def test_sigv4_query_is_encoded_once():
+    from app.services import backups
+    assert backups.canonical_query_string("list-type=2&prefix=backups%2F") == "list-type=2&prefix=backups%2F"
+    assert backups.canonical_query_string("prefix=a b&x=1") == "prefix=a%20b&x=1"
+    # AWS SigV4 reference example (GET with query): canonical query must be sorted & singly encoded
+    assert backups.canonical_query_string("max-keys=2&prefix=J") == "max-keys=2&prefix=J"

@@ -32,7 +32,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlparse, unquote
 from xml.etree import ElementTree
 
 import httpx
@@ -104,6 +104,18 @@ class LocalBackend:
         (self.root / key).unlink(missing_ok=True)
 
 
+def canonical_query_string(query: str) -> str:
+    """SigV4 canonical query: each name/value URI-encoded exactly once (decode first, so an already-encoded
+    value such as prefix=backups%2F is not double-encoded to backups%252F, which makes providers return 403)."""
+    pairs = []
+    for q in (query or "").split("&"):
+        if not q:
+            continue
+        k, _, v = q.partition("=")
+        pairs.append((quote(unquote(k), safe="-_.~"), quote(unquote(v), safe="-_.~")))
+    return "&".join(f"{k}={v}" for k, v in sorted(pairs))
+
+
 def sigv4_headers(method: str, url: str, region: str, access_key: str, secret_key: str, payload_hash: str,
                   extra_headers: dict | None = None, amz_date: str | None = None, service: str = "s3") -> dict:
     """AWS Signature Version 4 (works for Amazon S3 and Cloudflare R2)."""
@@ -113,8 +125,7 @@ def sigv4_headers(method: str, url: str, region: str, access_key: str, secret_ke
     headers = {"host": p.netloc, "x-amz-content-sha256": payload_hash, "x-amz-date": amz_date}
     for k, v in (extra_headers or {}).items():
         headers[k.lower()] = v
-    canonical_query = "&".join(sorted(
-        f"{quote(k, safe='-_.~')}={quote(v, safe='-_.~')}" for k, _, v in (q.partition("=") for q in p.query.split("&") if q)))
+    canonical_query = canonical_query_string(p.query)
     signed = ";".join(sorted(headers))
     canonical_headers = "".join(f"{k}:{str(headers[k]).strip()}\n" for k in sorted(headers))
     canonical = "\n".join([method, quote(p.path or "/", safe="/-_.~"), canonical_query, canonical_headers, signed, payload_hash])
