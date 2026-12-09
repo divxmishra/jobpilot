@@ -988,7 +988,7 @@ fieldset.field { border: 0; padding: 0; margin: 0; } fieldset.field legend { fon
 .lp-foot > * { pointer-events: auto; }
 .lp-author { display: flex; align-items: center; gap: 12px; background: rgba(9, 18, 34, .82); backdrop-filter: blur(8px); border: 1px solid rgba(150, 180, 230, .2);
   border-radius: 16px; padding: 10px 14px 10px 10px; max-width: 340px; }
-.lp-avatar { width: 44px; height: 44px; border-radius: 50%; overflow: hidden; flex: none; background: linear-gradient(140deg, #24467f, #0e7489); display: grid; place-items: center; }
+.lp-avatar { width: 54px; height: 54px; border: 2px solid rgba(111, 211, 229, .45); border-radius: 50%; overflow: hidden; flex: none; background: linear-gradient(140deg, #24467f, #0e7489); display: grid; place-items: center; }
 .lp-avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .lp-avatar.initials { color: #fff; font-weight: 700; font-size: 14px; letter-spacing: .03em; }
 .lp-author-name { color: #fff; font-weight: 650; font-size: 13.5px; }

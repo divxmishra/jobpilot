@@ -84,7 +84,7 @@ export async function render(ctx) {
         h("label", { class: "field", for: "s-excos" }, "Excluded companies", exCos), h("label", { class: "field", for: "s-exkw" }, "Excluded keywords", exKw),
         h("p", { class: "xs muted" }, "Postings asking for fees, unpaid or commission-only work, or sensitive personal data are always flagged.")),
       h("section", { class: "card card-pad stack" }, h("h2", { class: "h3" }, "Matching rules"),
-        h("ul", { class: "evidence-list small" }, h("li", null, "Recommended jobs need 6.5/10 or more and must pass every eligibility check. This minimum is fixed."),
+        h("ul", { class: "evidence-list small" }, h("li", null, "Jobs are shown only when they score 4.0/10 or more and must pass every eligibility check. This minimum is fixed."),
           h("li", null, "Recent means originally posted within the last 7 days. Undated jobs are shown separately."),
           h("li", null, "Job sources are managed by JobPilot (official company job boards and Remotive).")),
         h("label", { class: "check", for: "s-auto" }, auto, "Run discovery automatically every 24 hours")),

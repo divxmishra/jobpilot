@@ -144,7 +144,8 @@ def provision_env_accounts() -> list[str]:
     """
     notes = []
     for e_key, p_key, role, tag, default_name in ENV_ACCOUNTS:
-        email, pw = (os.getenv(e_key) or "").strip().lower(), os.getenv(p_key) or ""
+        # strip pasted line breaks/tabs (not inner characters) so a copy-paste newline can't silently change the password
+        email, pw = (os.getenv(e_key) or "").strip().lower(), (os.getenv(p_key) or "").strip("\r\n\t")
         if not email and not pw:
             continue
         if not email or not pw:

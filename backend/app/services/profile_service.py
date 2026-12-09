@@ -33,7 +33,7 @@ DEFAULT_PREFERENCES = {
     "excluded_keywords": [],
     "work_authorization_countries": [],
     "exclusions": {"fees": True, "unpaid": True, "commission_only": True, "suspicious_data": True, "unverifiable": True},
-    "match_threshold": 65,              # fixed product rule (evaluation.MATCH_THRESHOLD); kept for display only
+    "match_threshold": 40,              # fixed product rule (evaluation.MATCH_THRESHOLD); kept for display only
     "max_job_age_days": 7,              # fixed: verified recent = posted within 7 days
     "fresher": None,                    # None = not set yet (auto-detected from the resume in onboarding), True/False = user-confirmed
     "role_priorities": {},              # {target role: 1 (highest) .. n}; ordering only, never affects scores or eligibility
@@ -357,7 +357,7 @@ def get_preferences() -> dict:
     prefs = copy.deepcopy(DEFAULT_PREFERENCES)
     stored = db.get_user_setting("preferences", {}) or {}
     prefs.update({k: v for k, v in stored.items() if k in DEFAULT_PREFERENCES})
-    prefs["match_threshold"], prefs["max_job_age_days"] = 65, 7   # fixed rules, whatever was stored before
+    prefs["match_threshold"], prefs["max_job_age_days"] = 40, 7   # fixed rules, whatever was stored before
     ex = copy.deepcopy(DEFAULT_PREFERENCES["exclusions"])
     ex.update(stored.get("exclusions", {}) or {})
     prefs["exclusions"] = ex
@@ -396,7 +396,7 @@ def save_preferences(new: dict) -> dict:
         if k in new:
             cur[k] = bool(new[k])
     # match_threshold / max_job_age_days are fixed product rules and are ignored if sent.
-    cur["match_threshold"], cur["max_job_age_days"] = 65, 7
+    cur["match_threshold"], cur["max_job_age_days"] = 40, 7
     if "fresher" in new:
         cur["fresher"] = None if new["fresher"] is None else bool(new["fresher"])
     if "role_priorities" in new:

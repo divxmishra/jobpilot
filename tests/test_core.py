@@ -126,13 +126,13 @@ def test_below_threshold_never_recommended(fresh):
     assert fresh.post(f"/api/jobs/{job['id']}/resumes").status_code == 409
 
 
-def test_threshold_is_fixed_at_65_and_saving_prefs_does_not_rescore(fresh):
+def test_threshold_is_fixed_at_40_and_saving_prefs_does_not_rescore(fresh):
     setup_profile(fresh, experienced_text())
     job = add_job(fresh, "Senior Backend Engineer", "Initech", JD_SENIOR)
     assert job["status"] == "qualified"
     r = fresh.put("/api/preferences", json={"match_threshold": 99, "target_roles": ["Backend Engineer", "Platform Engineer"]})
     assert r.status_code == 200 and r.json()["task"] is None
-    assert r.json()["preferences"]["match_threshold"] == 65                       # not user-adjustable
+    assert r.json()["preferences"]["match_threshold"] == 40                       # not user-adjustable
     assert r.json()["scores_outdated"] is True                                   # flagged, recalculated on next discovery
     assert fresh.get(f"/api/jobs/{job['id']}").json()["status"] == "qualified"
 

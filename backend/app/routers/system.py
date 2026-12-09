@@ -74,7 +74,7 @@ def dashboard():
                       "needs_roles": not ps.get_preferences().get("target_roles")},
         "recommended": rec, "documents_review": docs_review, "applications": apps, "recent_activity": recent,
         "pending_approvals": len(_approvals()), "usage": ai.usage_summary(), "plan_usage": usage, "alerts": alerts,
-        "health": _system_health(), "threshold": 65,
+        "health": _system_health(), "threshold": 40,
     }
 
 

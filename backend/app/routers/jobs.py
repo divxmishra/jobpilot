@@ -37,7 +37,7 @@ RANKING = ("COALESCE(match_score, -1) DESC, (page_status = 'active' AND COALESCE
            "(fresher_ok * {fresher}) DESC, COALESCE(posted_at, '') DESC, role_rank ASC, created_at DESC")
 SORTS = {"match": RANKING, "posted": "COALESCE(posted_at, '') DESC, created_at DESC",
          "company": "company COLLATE NOCASE ASC", "newest": "created_at DESC", "salary": "COALESCE(salary_max, -1) DESC"}
-LIST_COLS = ("id, company, title, location, work_mode, employment_type, seniority, salary_text, salary_max, salary_currency, role_rank, fresher_ok, "
+LIST_COLS = ("id, company, title, location, work_mode, employment_type, seniority, salary_text, salary_max, salary_currency, role_rank, fresher_ok, found_by, found_reason, "
              "posted_at, verified_at, source, source_url, apply_url, alt_urls, page_status, match_score, eligibility_result, "
              "status, decision, decision_reason, extraction_complete, created_at, updated_at")
 
@@ -106,7 +106,7 @@ def list_jobs(view: str = "recommended", q: str = "", source: str = "", work_mod
     counts = {k: db.query_one(f"SELECT COUNT(*) n FROM jobs WHERE {v} AND user_id = ?", (uid(),))["n"] for k, v in VIEWS.items()}
     sources = [r["source"] for r in db.query("SELECT DISTINCT source FROM jobs WHERE user_id = ? ORDER BY source", (uid(),))]
     return {"items": rows, "total": total, "page": page, "page_size": page_size, "counts": counts, "sources": sources,
-            "threshold": 65, "has_more": page * page_size < total}
+            "threshold": 40, "has_more": page * page_size < total}
 
 
 class AnalyzeText(BaseModel):

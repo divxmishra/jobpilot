@@ -32,7 +32,13 @@ function gate(title, body) {
 async function securityGate() {
   const s = state.session;
   if (!s.authenticated) { location.href = "/login?next=/admin"; return false; }
-  if (!s.is_staff) { gate("Not permitted", h("div", { class: "stack" }, h("p", { class: "text-2" }, "This area is restricted to JobPilot staff."), h("a", { class: "btn", href: "/app" }, "Back to the app"))); return false; }
+  if (!s.is_staff) {
+    gate("Not permitted", h("div", { class: "stack" }, h("p", { class: "text-2" }, "This area is restricted to JobPilot staff."),
+      h("p", { class: "small" }, "You're signed in as ", h("strong", null, s.user?.email || "another account"), ". To open the admin panel, sign in with the owner account."),
+      h("div", { class: "row" }, h("button", { class: "btn btn-primary", onclick: async () => { await post("/api/auth/logout").catch(() => {}); location.href = "/login?next=/admin"; } }, "Sign out and switch account"),
+        h("a", { class: "btn", href: "/app" }, "Back to the app"))));
+    return false;
+  }
   if (!s.user.totp_enabled) {
     let setup;
     try { setup = await post("/api/auth/2fa/setup"); } catch (e) { gate("Two-factor setup", errorState(e)); return false; }

@@ -18,7 +18,7 @@ export async function render(ctx) {
     if (!ctx.isCurrent()) return;
     ctx.setTitle(j.title || "Job");
     const m = j.match, req = j.requirements || {};
-    const threshold = 65;   // fixed product rule
+    const threshold = 40;   // fixed product rule
     const act = async (btn, fn, okMsg) => withBusy(btn, async () => { try { await fn(); if (okMsg) toast(okMsg, "success"); ctx.refreshCounts(); load(); } catch (e) { toast(e.message, "error"); } });
 
     const actions = [];

@@ -6,7 +6,7 @@ import { badge, callout, confirmDialog, emptyState, errorState, loading, meter, 
 import { onDiscovery, startDiscovery } from "../main.js";
 
 const PRIMARY = [
-  ["recommended", "Recommended Jobs", "checkCircle", "Eligible, verified, 6.5+/10"],
+  ["recommended", "Recommended Jobs", "checkCircle", "Eligible, verified, 4.0+/10"],
   ["pending", "Pending Verification", "help", "Needs evidence before you apply"],
   ["documents", "Documents Awaiting Review", "file", "Tailored resumes to approve"],
 ];
@@ -82,6 +82,9 @@ export async function render(ctx) {
         failed.length ? h("span", { class: "badge b-warning", title: failed.map((f) => `${f.name}: ${f.error}`).join("\n") }, icon("alert", 12),
           `Incomplete coverage · ${failed.length} source${failed.length > 1 ? "s" : ""} unavailable`) : null,
         h("span", { class: "xs muted" }, "Runs automatically every 24 hours")));
+      if (st.search_mode) parts.push(h("div", { class: "xs muted" }, `Search: ${st.search_mode}`,
+        st.ai_matches != null ? ` · ${st.keyword_matches ?? 0} keyword matches, ${st.ai_matches} more found by AI` : "",
+        st.skipped_low_score ? ` · ${st.skipped_low_score} below 4.0/10 not saved` : ""));
       if (failed.length) parts.push(h("details", { class: "xs muted disc-fail" }, h("summary", null, "Which sources failed?"),
         h("ul", null, failed.map((f) => h("li", null, `${f.name}: ${f.error}`)))));
     } else {
@@ -125,7 +128,7 @@ export async function render(ctx) {
       shortlisted: "Shortlisted", dismissed: "Dismissed", closed: "Closed", older: "Older than 7 days" })[view] || "Jobs";
   }
   function viewHint() {
-    return ({ pending: "Apply stays disabled until verification passes.", near_match: "Eligible, but below the 6.5/10 minimum. Not recommended.",
+    return ({ pending: "Apply stays disabled until verification passes.", near_match: "Eligible, but below the 4.0/10 minimum. Not recommended.",
       rejected: "These failed a hard requirement — the exact reason is shown on each job.", closed: "Closure was verified on the source.",
       older: "Matches whose original posting date is more than 7 days ago.", dismissed: "Hidden from recommendations. History is kept." })[view];
   }
@@ -164,7 +167,7 @@ export async function render(ctx) {
   function zeroState() {
     if (view !== "recommended") return emptyState({ icon: "inbox", title: "Nothing here", body: "Jobs appear here after discovery or when you paste a job URL." });
     const box = h("div", { class: "card zero" }, h("h3", null, "No qualifying jobs right now"),
-      h("p", { class: "small text-2" }, "That's a valid result — JobPilot never lowers the 6.5/10 minimum or relaxes eligibility rules."));
+      h("p", { class: "small text-2" }, "That's a valid result — JobPilot never lowers the 4.0/10 minimum or relaxes eligibility rules."));
     suggestions().then((sug) => { if (sug) box.append(sug); });
     return box;
   }
@@ -225,7 +228,8 @@ export async function render(ctx) {
             j.employment_type ? h("span", null, fmt.cap(j.employment_type)) : null,
             h("span", null, icon("clock", 13), j.posted_at ? `Posted ${fmt.ago(j.posted_at)}` : "Posting date unknown"),
             h("span", null, icon("rupee", 13), j.salary_text || "Salary Not Disclosed")),
-          h("div", { class: "jc-tags" }, h("span", { class: "small strong" }, scoreLabel(j.match_score)), badge(j.status, j.status_label), verificationBadge(j))),
+          h("div", { class: "jc-tags" }, h("span", { class: "small strong" }, scoreLabel(j.match_score)), badge(j.status, j.status_label), verificationBadge(j),
+            j.found_by === "ai" ? h("span", { class: "badge b-outline", title: j.found_reason || "AI judged this title relevant to your target roles" }, icon("sparkle", 12), "Found by AI") : null)),
         toggle),
       details);
     toggle.addEventListener("click", async () => {
@@ -285,6 +289,7 @@ export async function render(ctx) {
       h("div", { class: "jc-grid" },
         h("div", null, h("h4", null, "Eligibility"), h("ul", { class: "gate-list" }, gates.filter((g) => g.result !== "unknown").map((g) => h("li", { class: `g-${g.result}` }, badge(g.result), h("span", { class: "small" }, ` ${g.label}: ${g.detail}`))))),
         h("div", null, h("h4", null, "Verification & sources"),
+          j.found_by === "ai" ? h("p", { class: "small" }, icon("sparkle", 12), " Found by AI: ", j.found_reason || "relevant to your target roles") : null,
           h("p", { class: "small text-2" }, j.page_status_detail || "Not verified yet", j.verified_at ? h("span", { class: "xs muted" }, ` · checked ${fmt.ago(j.verified_at)}`) : null),
           h("ul", { class: "src-list" }, [j.source_url, ...(j.alt_urls || [])].filter(Boolean).map((u) => h("li", null, h("a", { href: u, target: "_blank", rel: "noopener noreferrer" }, icon("external", 12), new URL(u).hostname)))),
           !j.extraction_complete ? h("p", { class: "xs warn-text" }, icon("alert", 12), " Incomplete description: missing ", (j.missing_fields || []).join(", ")) : null)),

@@ -398,6 +398,8 @@ def main():
         def s_admin_denied():
             page.goto(BASE + "/admin")
             expect(page.get_by_role("heading", name="Not permitted")).to_be_visible()
+            expect(page.get_by_role("button", name="Sign out and switch account")).to_be_visible()
+            expect(page.get_by_text("priya@example.com")).to_be_visible()
         s_admin_denied()
 
         @step("Mobile & tablet: no horizontal overflow; hamburger nav with five sections")

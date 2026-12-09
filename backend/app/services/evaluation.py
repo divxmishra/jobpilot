@@ -21,7 +21,7 @@ WEIGHTS = {"required_skills": 35, "preferred_skills": 10, "keywords": 15, "exper
            "seniority": 10, "education": 5, "domain": 5, "preferences": 5}
 SENIORITY_LEVEL = {"intern": 0, "entry": 0, "mid": 2, "senior": 3, "lead": 4, "director": 4}
 TRANSFERABLE_CREDIT = 0.25
-MATCH_THRESHOLD = 65.0      # fixed product rule; not user- or AI-adjustable
+MATCH_THRESHOLD = 40.0      # minimum match (owner decision 2026-12-10); not user- or AI-adjustable
 FRESH_DAYS = 7              # a "verified recent" job was originally posted within this many days
 FRESHER_MAX_YEARS = 2       # freshers may be shown roles asking up to this many years when freshers are explicitly eligible
 EXPLICIT_MANDATORY = re.compile(r"\b(must|mandatory|essential|required|requirement|non[- ]negotiable)\b", re.I)
@@ -513,7 +513,7 @@ def posting_age_days(job: dict) -> int | None:
 
 
 def decide(job: dict, elig: dict, match: dict, prefs: dict) -> tuple[str, str]:
-    """Return (status, explanation). Threshold is fixed at 65%; hard gates always win over the score."""
+    """Return (status, explanation). Minimum match is fixed at 40%; hard gates always win over the score."""
     thr = MATCH_THRESHOLD
     if job.get("page_status") in ("closed", "expired", "not_found"):
         return "expired", "Closed: " + (job.get("page_status_detail") or "the posting is closed or was removed.")
@@ -527,8 +527,8 @@ def decide(job: dict, elig: dict, match: dict, prefs: dict) -> tuple[str, str]:
         pend = [g for g in elig["gates"] if g["result"] == "needs_verification"]
         return "needs_review", f"Match {s / 10:.1f}/10. Pending verification: " + "; ".join(g["label"] for g in pend)
     if s < thr:
-        return "near_match", f"Eligible, but match {s / 10:.1f}/10 is below the 6.5/10 minimum."
+        return "near_match", f"Eligible, but match {s / 10:.1f}/10 is below the {thr / 10:.1f}/10 minimum."
     age = posting_age_days(job)
     if age is not None and age > FRESH_DAYS:
         return "stale", f"Match {s / 10:.1f}/10, but it was posted {age} days ago (older than {FRESH_DAYS} days)."
-    return "qualified", f"Eligible and verified; match {s / 10:.1f}/10 ≥ 6.5/10" + ("" if age is not None else " (posting date unknown)") + "."
+    return "qualified", f"Eligible and verified; match {s / 10:.1f}/10 ≥ {thr / 10:.1f}/10" + ("" if age is not None else " (posting date unknown)") + "."

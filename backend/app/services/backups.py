@@ -56,12 +56,17 @@ def _cfg() -> dict:
         return {"interval_hours": 6, "debounce_minutes": 5, "retention": 14}
 
 
+def _env(name: str, default: str = "") -> str:
+    """Environment value with pasted whitespace/line breaks removed (a trailing newline breaks request headers)."""
+    return (os.getenv(name) or default).strip()
+
+
 def s3_configured() -> bool:
-    return all(os.getenv(k) for k in ("BACKUP_S3_ENDPOINT", "BACKUP_S3_BUCKET", "BACKUP_S3_ACCESS_KEY_ID", "BACKUP_S3_SECRET_ACCESS_KEY"))
+    return all(_env(k) for k in ("BACKUP_S3_ENDPOINT", "BACKUP_S3_BUCKET", "BACKUP_S3_ACCESS_KEY_ID", "BACKUP_S3_SECRET_ACCESS_KEY"))
 
 
 def encryption_key() -> bytes | None:
-    raw = os.getenv("BACKUP_ENCRYPTION_KEY", "")
+    raw = _env("BACKUP_ENCRYPTION_KEY")
     if not raw:
         return None
     return hashlib.sha256(("jobpilot-backup|" + raw).encode()).digest()
@@ -129,11 +134,11 @@ class S3Backend:
     name = "s3"
 
     def __init__(self):
-        self.endpoint = os.getenv("BACKUP_S3_ENDPOINT", "").rstrip("/")
-        self.bucket = os.getenv("BACKUP_S3_BUCKET", "")
-        self.key_id = os.getenv("BACKUP_S3_ACCESS_KEY_ID", "")
-        self.secret = os.getenv("BACKUP_S3_SECRET_ACCESS_KEY", "")
-        self.region = os.getenv("BACKUP_S3_REGION", "auto")
+        self.endpoint = _env("BACKUP_S3_ENDPOINT").rstrip("/")
+        self.bucket = _env("BACKUP_S3_BUCKET").strip("/")
+        self.key_id = _env("BACKUP_S3_ACCESS_KEY_ID")
+        self.secret = _env("BACKUP_S3_SECRET_ACCESS_KEY")
+        self.region = _env("BACKUP_S3_REGION", "auto") or "auto"
         if not self.endpoint.startswith("https://"):
             raise ValueError("BACKUP_S3_ENDPOINT must be an https:// URL")
 
@@ -142,8 +147,13 @@ class S3Backend:
 
     def _req(self, method: str, url: str, body: bytes = b"", extra: dict | None = None) -> httpx.Response:
         h = sigv4_headers(method, url, self.region, self.key_id, self.secret, hashlib.sha256(body).hexdigest(), extra)
-        with httpx.Client(timeout=120) as c:
-            r = c.request(method, url, content=body if body else None, headers=h)
+        try:
+            with httpx.Client(timeout=120) as c:
+                r = c.request(method, url, content=body if body else None, headers=h)
+        except (httpx.LocalProtocolError, ValueError) as e:
+            # never echo request headers (they contain the access key ID and signature)
+            raise RuntimeError(f"Object storage {method} request was rejected locally ({type(e).__name__}); "
+                               "check the BACKUP_S3_* values for stray spaces or characters") from None
         if r.status_code >= 300:
             raise RuntimeError(f"Object storage {method} failed: HTTP {r.status_code}")
         return r

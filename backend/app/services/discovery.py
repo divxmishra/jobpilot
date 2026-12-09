@@ -19,7 +19,7 @@ from .. import audit, db
 from ..context import as_user, uid
 from ..config import settings
 from . import job_extract as jx
-from . import net, pipeline, profile_service as ps, sources
+from . import ai, evaluation, net, pipeline, profile_service as ps, sources
 from .evaluation import FRESH_DAYS
 from .textutil import tokens
 
@@ -97,16 +97,31 @@ def _fetch_json(url: str):
     return None, err
 
 
-def list_source(c: dict, terms: set[str] | None = None, prefs: dict | None = None) -> tuple[list[dict], str | None]:
-    """Return (extracted job dicts, error). With `terms`, irrelevant/old/out-of-area listings are skipped before
-    any detail request, so large boards stay cheap on the 512 MB server."""
+def list_source(c: dict, terms: set[str] | None = None, prefs: dict | None = None, *, approved: dict[str, str] | None = None,
+                collect: list | None = None) -> tuple[list[dict], str | None]:
+    """Return (extracted job dicts, error). Old/out-of-area listings are skipped before any detail request, so large
+    boards stay cheap on the 512 MB server.
+
+    Hybrid search: a listing is kept when its title matches the user's role keywords OR the AI approved the title
+    (`approved`: lower-cased title -> reason). With `collect`, nothing is fetched in detail: every fresh, in-area title
+    is appended as (title, keyword_match) so the AI can review the non-keyword ones in one batch."""
     prefs = prefs or {}
     ats, tok = c["ats"], (c.get("token") or "").strip()
 
     def keep(title, loc, posted):
         if terms is None:
-            return True
-        return _relevant(title or "", terms) and not _too_old(posted) and _location_ok(loc, prefs)
+            return "keyword"
+        if _too_old(posted) or not _location_ok(loc, prefs):
+            return None
+        kw = _relevant(title or "", terms)
+        if collect is not None:
+            collect.append((title or "", kw))
+            return None
+        if kw:
+            return "keyword"
+        if approved and (title or "").strip().lower() in approved:
+            return "ai"
+        return None
 
     out: list[dict] = []
     if ats == "greenhouse":
@@ -114,10 +129,12 @@ def list_source(c: dict, terms: set[str] | None = None, prefs: dict | None = Non
         if err:
             return [], err
         for j in (data or {}).get("jobs", []):
-            if not keep(j.get("title"), (j.get("location") or {}).get("name"), j.get("first_published")):
+            fb = keep(j.get("title"), (j.get("location") or {}).get("name"), j.get("first_published"))
+            if not fb:
                 continue
             x = jx.from_greenhouse(tok, str(j.get("id")), j.get("absolute_url") or "")  # detail request for the full description
             x["company"] = c["name"]
+            x["found_by"] = fb
             out.append(x)
     elif ats == "lever":
         data, err = _fetch_json(f"https://api.lever.co/v0/postings/{tok}?mode=json")
@@ -125,10 +142,12 @@ def list_source(c: dict, terms: set[str] | None = None, prefs: dict | None = Non
             return [], err
         for j in data or []:
             posted = datetime.fromtimestamp(j["createdAt"] / 1000, timezone.utc).isoformat() if j.get("createdAt") else None
-            if not keep(j.get("text"), (j.get("categories") or {}).get("location"), posted):
+            fb = keep(j.get("text"), (j.get("categories") or {}).get("location"), posted)
+            if not fb:
                 continue
             x = jx.from_lever(tok, j.get("id"), j.get("hostedUrl") or "", data=j)
             x["company"] = c["name"]
+            x["found_by"] = fb
             out.append(x)
     elif ats == "ashby":
         data, err = _fetch_json(f"https://api.ashbyhq.com/posting-api/job-board/{tok}?includeCompensation=true")
@@ -137,10 +156,12 @@ def list_source(c: dict, terms: set[str] | None = None, prefs: dict | None = Non
         for j in (data or {}).get("jobs", []):
             if j.get("isListed") is False:
                 continue
-            if not keep(j.get("title"), j.get("location"), j.get("publishedAt")):
+            fb = keep(j.get("title"), j.get("location"), j.get("publishedAt"))
+            if not fb:
                 continue
             x = jx.from_ashby(tok, j.get("id"), j.get("jobUrl") or "", data=j)
             x["company"] = c["name"]
+            x["found_by"] = fb
             out.append(x)
     elif ats == "remotive":
         from urllib.parse import quote
@@ -149,7 +170,8 @@ def list_source(c: dict, terms: set[str] | None = None, prefs: dict | None = Non
             return [], err
         for j in (data or {}).get("jobs", []):
             posted = (j.get("publication_date") or "")[:10] or None
-            if not keep(j.get("title"), j.get("candidate_required_location"), posted):
+            fb = keep(j.get("title"), j.get("candidate_required_location"), posted)
+            if not fb:
                 continue
             x = jx._empty("remotive", j.get("url") or "")
             x.update(title=j.get("title"), company=j.get("company_name"), location=j.get("candidate_required_location"),
@@ -157,7 +179,9 @@ def list_source(c: dict, terms: set[str] | None = None, prefs: dict | None = Non
                      posted_at=posted, external_id=str(j.get("id")),
                      description=jx.html_to_text(j.get("description") or ""), salary_text=j.get("salary") or None,
                      page_status="active", page_status_detail="Listed on the Remotive public API")
-            out.append(jx.finalize(x))
+            x = jx.finalize(x)
+            x["found_by"] = fb
+            out.append(x)
     elif ats == "career_page":
         r = net.fetch(c["careers_url"])
         if r.error or (r.status or 0) >= 400:
@@ -217,20 +241,49 @@ def _run(task=None, trigger: str = "manual") -> dict:
         processed = 0
         if not terms:
             plan = []
+        # ---- phase 1: list every source once; keyword-check titles (board responses are cached for phase 3)
+        failed: set[str] = set()
+        others: dict[str, str] = {}          # lower-cased title -> original title (no keyword match)
         for i, c in enumerate(plan):
             if task and task.cancelled():
                 break
-            if processed >= max_per_run:
-                break
             if task:
-                task.progress(0.05 + i / max(1, len(plan)) * 0.8, f"Checking {c['name']} ({i + 1} of {len(plan)})")
+                task.progress(0.05 + i / max(1, len(plan)) * 0.3, f"Scanning {c['name']} ({i + 1} of {len(plan)})")
             stats["sources"] += 1
-            listings, err = list_source(c, terms, prefs)
+            seen: list = []
+            _, err = list_source(c, terms, prefs, collect=seen)
             if err:
+                failed.add(c["name"])
                 stats["source_errors"] += 1
                 stats["failed_sources"].append({"name": c["name"], "error": err[:160]})
                 audit.log("failure", "source_error", f"Source {c['name']} ({c['ats']}) failed: {err}", level="warning",
                           entity_type="company", entity_id=c.get("id"))
+                continue
+            for title, kw in seen:
+                if not kw and title.strip():
+                    others.setdefault(title.strip().lower(), title.strip())
+            stats["keyword_matches"] = stats.get("keyword_matches", 0) + sum(1 for _, kw in seen if kw)
+        # ---- phase 2: AI reviews the titles keywords missed (one batched call per ~120 titles; skipped without AI)
+        approved: dict[str, str] = {}
+        if others and not (task and task.cancelled()):
+            if task:
+                task.progress(0.38, f"AI is reviewing {len(others)} other job titles")
+            titles = list(others.values())[:600]
+            for idx, why in ai.classify_titles(prefs.get("target_roles") or [], titles).items():
+                approved[titles[idx].lower()] = why
+        stats["ai_reviewed_titles"] = len(others) if ai.status()["active"] else 0
+        stats["ai_matches"] = len(approved)
+        stats["search_mode"] = "hybrid (keywords + AI)" if ai.status()["active"] else "keywords only (AI not configured)"
+        # ---- phase 3: fetch details, score against the resume, keep only jobs scoring at least the minimum
+        for i, c in enumerate(plan):
+            if task and task.cancelled():
+                break
+            if processed >= max_per_run or c["name"] in failed:
+                continue
+            if task:
+                task.progress(0.4 + i / max(1, len(plan)) * 0.45, f"Matching jobs from {c['name']} ({i + 1} of {len(plan)})")
+            listings, err = list_source(c, terms, prefs, approved=approved)
+            if err:
                 continue
             stats["listed"] += len(listings)
             for x in listings:
@@ -238,14 +291,17 @@ def _run(task=None, trigger: str = "manual") -> dict:
                     break
                 if processed >= max_per_run:
                     break
-                if not _relevant(x.get("title") or "", terms):
-                    stats["skipped_irrelevant"] += 1
-                    continue
-                if _too_old(x.get("posted_at")):
-                    stats["skipped_old"] += 1
-                    continue
                 try:
+                    if profile and not pipeline.find_duplicate(x):
+                        pre = pipeline.assess(x, profile)
+                        if (pre["match"].get("score") or 0) < evaluation.MATCH_THRESHOLD:
+                            stats["skipped_low_score"] = stats.get("skipped_low_score", 0) + 1
+                            continue           # below the minimum: not saved at all
                     job, dup = pipeline.ingest(x, trigger=f"discovery:{c['name']}")
+                    if x.get("found_by"):
+                        why = approved.get((x.get("title") or "").strip().lower()) if x["found_by"] == "ai" else None
+                        db.execute("UPDATE jobs SET found_by = ?, found_reason = ? WHERE id = ? AND user_id = ?",
+                                   (x["found_by"], why, job["id"], uid()))
                     if dup:
                         stats["duplicates"] += 1
                     else:

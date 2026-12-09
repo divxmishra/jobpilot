@@ -42,7 +42,7 @@ function mobilePreview() {
 }
 
 function authorCard() {
-  const img = h("img", { src: PHOTO, alt: "Divyanshu Mishra", width: 44, height: 44, loading: "lazy" });
+  const img = h("img", { src: PHOTO, alt: "Divyanshu Mishra", width: 54, height: 54 });
   const avatar = h("span", { class: "lp-avatar" }, img);
   img.addEventListener("error", () => { img.remove(); avatar.textContent = "DM"; avatar.classList.add("initials"); });
   return h("div", { class: "lp-author" }, avatar,

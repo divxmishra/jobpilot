@@ -26,7 +26,7 @@ export function badge(status, labelOverride) {
   return h("span", { class: `badge ${cls}` }, icon(ic, 12), labelOverride || label);
 }
 
-export function scoreRing(score, { size = "", threshold = 65, label = "match" } = {}) {
+export function scoreRing(score, { size = "", threshold = 40, label = "match" } = {}) {
   const s = score ?? 0;
   const color = score === null || score === undefined ? "var(--text-3)" : s >= threshold ? "var(--success)" : s >= threshold - 10 ? "var(--warning)" : "var(--danger)";
   const el = h("div", { class: `ring ${size}`, role: "img", "aria-label": score == null ? `No ${label} score` : `${s}% ${label}` }, h("span", null, score == null ? "—" : `${s}%`));
@@ -39,13 +39,13 @@ export function score10(score) { return score == null ? null : Math.floor(score)
 export function scoreLabel(score) {
   if (score == null) return "Not scored";
   if (score >= 80) return "Strong match";
-  if (score >= 65) return "Good match";
-  if (score >= 50) return "Partial match";
+  if (score >= 60) return "Good match";
+  if (score >= 40) return "Fair match";
   return "Weak match";
 }
 export function scorePill(score, { big = false } = {}) {
   const s = score10(score);
-  const cls = score == null ? "sp-none" : score >= 80 ? "sp-strong" : score >= 65 ? "sp-good" : score >= 50 ? "sp-partial" : "sp-weak";
+  const cls = score == null ? "sp-none" : score >= 80 ? "sp-strong" : score >= 60 ? "sp-good" : score >= 40 ? "sp-partial" : "sp-weak";
   return h("div", { class: `score-pill ${cls} ${big ? "big" : ""}`, role: "img", "aria-label": s == null ? "Not scored" : `${s.toFixed(1)} out of 10, ${scoreLabel(score)}` },
     h("span", { class: "sp-num" }, s == null ? "—" : s.toFixed(1)), h("span", { class: "sp-den" }, "/10"));
 }
@@ -210,12 +210,12 @@ const MODE = { remote: "Remote", hybrid: "Hybrid", onsite: "On-site", unknown: "
 export function jobNextAction(j) {
   return {
     qualified: "Review evidence, then shortlist", shortlisted: "Generate a tailored resume", needs_review: "Verify flagged requirements",
-    near_match: "Below 6.5/10 — not recommended", new: "Waiting for evaluation", expired: "Posting closed — no action",
+    near_match: "Below 4.0/10 — not recommended", new: "Waiting for evaluation", expired: "Posting closed — no action",
     not_eligible: "Failed a hard requirement", below_threshold: "Not a match", dismissed: "Dismissed by you",
   }[j.status] || "Open details";
 }
 
-export function jobCard(j, { threshold = 65, navigate, actions } = {}) {
+export function jobCard(j, { threshold = 40, navigate, actions } = {}) {
   const open = (e) => { e.preventDefault(); navigate(`/app/jobs/${j.id}`); };
   const dupCount = (j.alt_urls || []).length;
   return h("article", { class: "card job-card", "aria-labelledby": `jt-${j.id}` },
@@ -250,7 +250,7 @@ export function gatesList(gates, { onConfirm } = {}) {
     g.result === "needs_verification" && onConfirm ? h("button", { class: "btn btn-sm", onclick: (e) => onConfirm(g, e.currentTarget) }, "I meet this") : h("span"))));
 }
 
-export function scoreBreakdown(match, threshold = 65) {
+export function scoreBreakdown(match, threshold = 40) {
   if (!match) return h("p", { class: "muted" }, "Not scored yet.");
   const rows = match.components.map((c) => h("div", { class: "bd-row" },
     h("div", null, h("div", { style: { fontWeight: 600 } }, c.label), h("div", { class: "xs muted" }, c.detail)),
@@ -259,7 +259,7 @@ export function scoreBreakdown(match, threshold = 65) {
   return h("div", { class: "stack" },
     h("div", { class: "row" }, scorePill(match.score, { big: true }),
       h("div", null, h("div", { style: { fontWeight: 650, fontSize: "16px" } }, `${(Math.floor(match.score) / 10).toFixed(1)}/10 · ${scoreLabel(match.score)}`),
-        h("div", { class: "small text-2" }, `Minimum for recommendation 6.5/10 · confidence ${match.confidence} · rubric ${match.rubric_version}`),
+        h("div", { class: "small text-2" }, `Minimum 4.0/10 · confidence ${match.confidence} · rubric ${match.rubric_version}`),
         h("div", { class: "xs muted" }, "Score uses only your verified profile facts and is never rounded up. Weights of non-applicable components are excluded."))),
     h("div", { class: "breakdown" }, rows),
     match.uncertainties?.length ? callout("warn", h("div", null, h("strong", null, "Uncertainty"), h("ul", { class: "evidence-list" }, match.uncertainties.map((u) => h("li", null, u))))) : null);

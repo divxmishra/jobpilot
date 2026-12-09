@@ -1,4 +1,4 @@
-"""MVP redesign: approved resolutions (fixed 65% threshold, 7-day freshness, categories, env-provisioned logins,
+"""MVP redesign: approved resolutions (fixed 40% minimum, 7-day freshness, categories, env-provisioned logins,
 server-side sources, Paste-URL analysis without saving, applications: manual/attachments/notes/reminders/archive)."""
 from __future__ import annotations
 
@@ -73,9 +73,9 @@ Requirements
 - Terraform, Ansible, Kafka, Spark
 Full-time.""")
     assert weak["status"] == "near_match" and weak["status_label"] == "Near Match"
-    assert "6.5/10" in weak["decision_reason"]
+    assert "4.0/10" in weak["decision_reason"]
     prefs = fresh.get("/api/preferences").json()
-    assert prefs["match_threshold"] == 65 and prefs["max_job_age_days"] == 7
+    assert prefs["match_threshold"] == 40 and prefs["max_job_age_days"] == 7
     counts = fresh.get("/api/jobs?view=near_match").json()["counts"]
     assert counts["near_match"] == 1 and counts["rejected"] == 0                  # low score is not a rejection
 
@@ -447,3 +447,73 @@ def test_learning_resources_are_official_links_only():
     assert learning.resources_for("Python")[0]["url"].startswith("https://docs.python.org")
     assert learning.resources_for("k8s")[0]["url"].startswith("https://kubernetes.io")
     assert learning.resources_for("Some Obscure Tool") == []
+
+
+def test_pasted_newlines_in_env_settings_are_ignored(app_env, monkeypatch):
+    from app.services import auth, backups
+    monkeypatch.setenv("BACKUP_S3_ENDPOINT", "https://s3.us-east-005.backblazeb2.com/\n")
+    monkeypatch.setenv("BACKUP_S3_BUCKET", " jobpilot-backups\n")
+    monkeypatch.setenv("BACKUP_S3_ACCESS_KEY_ID", "00525002bb11d410000000001\n")
+    monkeypatch.setenv("BACKUP_S3_SECRET_ACCESS_KEY", "secret\r\n")
+    monkeypatch.setenv("BACKUP_S3_REGION", "us-east-005\n")
+    s3 = backups.S3Backend() if hasattr(backups, "S3Backend") else None
+    cls = s3.__class__ if s3 else next(v for v in vars(backups).values() if isinstance(v, type) and hasattr(v, "_url"))
+    b = s3 or cls()
+    assert b.key_id == "00525002bb11d410000000001" and b.region == "us-east-005" and b.bucket == "jobpilot-backups"
+    h = backups.sigv4_headers("PUT", b._url("x"), b.region, b.key_id, b.secret, "0" * 64, {})
+    assert all("\n" not in str(v) for v in h.values())
+    monkeypatch.setenv("OWNER_EMAIL", "boss@example.com")
+    monkeypatch.setenv("OWNER_PASSWORD", "Boss-pass-2026!\n")
+    auth.provision_env_accounts()
+    with new_client() as c:
+        assert _login(c, "boss@example.com", "Boss-pass-2026!").status_code == 200
+
+
+
+# ------------------------------------------------------------------ hybrid search + 40% minimum
+def test_hybrid_search_keywords_plus_ai_and_low_scores_not_saved(fresh, monkeypatch):
+    from app.services import ai, discovery, entitlements, net
+    today = date.today().isoformat()
+    desc = JD_SENIOR.replace(chr(10), "<br>")
+    weak_desc = "Sales Executive<br>Requirements<br>- Cold calling<br>- CRM software<br>- Negotiation<br>- Lead generation"
+
+    def fetch_json(url):
+        if url.endswith("/boards/hy/jobs"):
+            return 200, {"jobs": [
+                {"id": 1, "title": "Senior Backend Engineer", "location": {"name": "Bengaluru, India"}, "first_published": today},
+                {"id": 2, "title": "API Platform Developer", "location": {"name": "Bengaluru, India"}, "first_published": today},
+                {"id": 3, "title": "Inside Sales Executive", "location": {"name": "Bengaluru, India"}, "first_published": today},
+                {"id": 4, "title": "Senior Backend Engineer - Payments", "location": {"name": "Pune, India"}, "first_published": today}]}, None
+        for jid, title, body in ((1, "Senior Backend Engineer", desc), (2, "API Platform Developer", desc), (4, "Senior Backend Engineer - Payments", weak_desc)):
+            if url.endswith(f"/boards/hy/jobs/{jid}"):
+                return 200, {"id": jid, "title": title, "location": {"name": "Bengaluru, India"}, "first_published": today,
+                             "absolute_url": f"https://boards.greenhouse.io/hy/jobs/{jid}", "content": body, "company_name": "Hy"}, None
+        return 200, {"jobs": []}, None
+    monkeypatch.setattr(net, "fetch_json", fetch_json)
+    discovery._cache.clear()
+    seen = {}
+
+    def fake_classify(roles, titles):
+        seen["titles"] = list(titles)
+        return {i: "Builds backend APIs" for i, t in enumerate(titles) if "API" in t}
+    monkeypatch.setattr(ai, "classify_titles", fake_classify)
+    monkeypatch.setattr(ai, "status", lambda: {"active": True, "model": "test"})
+    monkeypatch.setattr(ai, "refine_requirements", lambda job, req: req)
+    entitlements.save_system({"discovery": {"registry": [{"name": "Hy", "ats": "greenhouse", "token": "hy"}]}})
+    setup_profile(fresh, experienced_text())
+    fresh.put("/api/preferences", json={"target_roles": ["Backend Engineer"]})
+    t = wait_task(fresh, fresh.post("/api/discovery/run").json()["id"], timeout=120)
+    st = t["result"]
+    assert "Inside Sales Executive" in seen["titles"] and "Senior Backend Engineer" not in seen["titles"]   # AI only reviews non-keyword titles
+    assert st["search_mode"].startswith("hybrid") and st["ai_matches"] == 1 and st["keyword_matches"] == 2
+    assert st["skipped_low_score"] == 1                                         # keyword hit but scored < 4.0/10 -> not saved
+    jobs = {j["title"]: j for j in fresh.get("/api/jobs?view=all").json()["items"]}
+    assert set(jobs) == {"Senior Backend Engineer", "API Platform Developer"}
+    assert jobs["API Platform Developer"]["found_by"] == "ai" and jobs["API Platform Developer"]["found_reason"] == "Builds backend APIs"
+    assert jobs["Senior Backend Engineer"]["found_by"] == "keyword"
+    assert all(j["match_score"] >= 40 for j in jobs.values())
+
+
+def test_classify_titles_is_safe_without_ai(app_env):
+    from app.services import ai
+    assert ai.classify_titles(["Backend Engineer"], ["API Developer"]) == {}     # no keys -> keyword search only
