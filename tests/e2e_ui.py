@@ -107,6 +107,24 @@ def main():
             page.screenshot(path=SHOTS / "01-landing.png")
         s_landing()
 
+        @step("Explore: read-only tour of the five sections; every action asks to sign in")
+        def s_explore():
+            page.goto(BASE + "/")
+            page.get_by_role("link", name="Explore the app").click()
+            expect(page).to_have_url(re.compile(r"/explore$"))
+            expect(page.get_by_text("Explore mode — sample data.")).to_be_visible()
+            for sec, title in (("resumes", "Resume Studio"), ("applications", "Applications"), ("profile", "Profile"), ("settings", "Settings"), ("dashboard", "Hello, Sample user")):
+                page.get_by_role("navigation", name="Explore sections").get_by_role("link", name=title.replace("Hello, Sample user", "Dashboard"), exact=True).click()
+                expect(page.get_by_role("heading", level=1)).to_have_text(title)
+            page.get_by_role("button", name="Run Discovery").click()
+            gate = page.get_by_role("dialog", name="Sign in to use this")
+            expect(gate.get_by_role("link", name="Create account")).to_be_visible()
+            gate.get_by_role("button", name="Keep exploring").click()
+            assert page.request.get(BASE + "/api/jobs", headers={"X-Requested-With": "JobPilot"}).status == 401   # no data access without login
+            page.goto(BASE + "/demo")
+            expect(page).to_have_url(re.compile(r"/explore$"))
+        s_explore()
+
         @step("App routes require sign-in (redirect to login)")
         def s_guard():
             page.goto(BASE + "/app/applications")

@@ -15,11 +15,12 @@ const NAV = [
 const PUBLIC_ROUTES = [
   { re: /^\/$/, page: "public/landing" },
   { re: /^\/(login|register|forgot-password|reset-password|verify-email|setup-owner)$/, page: "public/auth" },
-  { re: /^\/demo(\/.*)?$/, page: "public/demo" },
+  { re: /^\/explore(\/(dashboard|resumes|applications|profile|settings))?$/, page: "public/explore" },
   { re: /^\/(privacy|terms)$/, page: "public/legal" },
 ];
 // Old section URLs now live inside the five sections (approved resolution 1).
 const LEGACY = {
+  "/demo": "/explore",
   "/app/discover": "/app", "/app/saved": "/app?view=shortlisted", "/app/approvals": "/app?view=documents",
   "/app/analytics": "/app#analytics", "/app/roadmap": "/app/resumes#skills", "/app/subscription": "/app/settings",
   "/app/usage": "/app/settings", "/app/account": "/app/settings#security",

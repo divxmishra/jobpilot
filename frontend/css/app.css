@@ -1019,3 +1019,16 @@ fieldset.field { border: 0; padding: 0; margin: 0; } fieldset.field legend { fon
 .auth-card { box-shadow: var(--shadow-lg); border-color: var(--border); }
 .auth-card h1 { font-family: "Instrument Serif", Georgia, serif; font-weight: 400; font-size: 34px; letter-spacing: -.01em; }
 .auth-kicker { color: var(--accent-text); }
+
+/* ---------- explore mode ---------- */
+.lp-ctas { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; margin-top: 8px; }
+.lp-ctas .lp-start { margin-top: 0; }
+.lp-explore { height: 50px; padding: 0 26px; font-size: 16px; font-weight: 600; border-radius: 999px; background: transparent; color: #e7edf6;
+  border: 1px solid rgba(150, 180, 230, .45); text-decoration: none !important; display: inline-flex; align-items: center; }
+.lp-explore:hover { background: rgba(255, 255, 255, .06); border-color: rgba(111, 211, 229, .7); }
+.explore-banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 20px; background: var(--accent-soft); color: var(--text);
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); font-size: 13.5px; }
+.explore-banner .icon { color: var(--accent-text); }
+.explore-setting { display: flex; align-items: center; gap: 14px; width: 100%; border: 1px solid var(--border); font: inherit; color: inherit; cursor: pointer; }
+.explore-setting:hover { border-color: var(--border-strong); box-shadow: var(--shadow-md); }
+@media (max-width: 640px) { .explore-banner { padding: 10px 14px; } .lp-ctas { width: 100%; } .lp-ctas .btn { flex: 1; justify-content: center; } }

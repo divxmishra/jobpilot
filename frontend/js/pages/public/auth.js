@@ -93,7 +93,7 @@ export async function render(ctx) {
     ctx.setTitle("Create account");
     if (!cfg.registration_open) {
       card = h("div", { class: "card auth-card stack" }, ...authHead("Sign-ups are paused", "New accounts aren't being accepted right now. If you already have an account, you can sign in as usual."),
-        h("a", { class: "btn btn-primary btn-block", href: "/login" }, "Sign in"), cfg.demo_enabled ? h("a", { class: "btn btn-block", href: "/demo" }, "Explore the demo") : null);
+        h("a", { class: "btn btn-primary btn-block", href: "/login" }, "Sign in"), h("a", { class: "btn btn-block", href: "/explore" }, "Explore the app"));
     } else {
       const name = field("name", "Full name", "text", { autocomplete: "name", required: true, maxlength: 120 });
       const email = field("email", "Email", "email", { autocomplete: "email", required: true, inputmode: "email" });
