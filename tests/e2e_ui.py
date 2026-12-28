@@ -241,6 +241,23 @@ def main():
             expect(page.locator(".list-head h2")).to_contain_text("Recommended Jobs")
         s_cards()
 
+        @step("Waking server: reads retry automatically after 502s instead of showing an error")
+        def s_wakeup():
+            hits = {"n": 0}
+
+            def flaky(route):
+                hits["n"] += 1
+                if hits["n"] <= 2:
+                    route.fulfill(status=502, body="Bad Gateway")
+                else:
+                    route.continue_()
+            page.route("**/api/dashboard", flaky)
+            page.goto(BASE + "/app")
+            expect(page.get_by_role("button", name=re.compile("Recommended Jobs"))).to_be_visible(timeout=20000)
+            page.unroute("**/api/dashboard")
+            assert hits["n"] >= 3 and page.locator(".empty.error").count() == 0
+        s_wakeup()
+
         @step("Paste Job URL: unreadable page → paste description → analysis (not saved) → Save")
         def s_paste():
             page.get_by_role("button", name="Paste Job URL").click()
@@ -474,7 +491,8 @@ def main():
         s_logout()
         browser.close()
 
-    real = [e for e in errors if "favicon" not in e and "404 (Not Found)" not in e and "401" not in e and "403" not in e and "402" not in e]
+    # "502 (Bad Gateway)" lines come from the wake-up step, which fakes two 502 responses on purpose
+    real = [e for e in errors if "favicon" not in e and "404 (Not Found)" not in e and "502 (Bad Gateway)" not in e and "401" not in e and "403" not in e and "402" not in e]
     print(f"\n{sum(r[1] for r in results)}/{len(results)} steps passed; {len(real)} console errors")
     for e in real[:20]:
         print("  console:", e[:300])

@@ -211,7 +211,7 @@ def _reevaluate_outdated(task) -> int:
     return len(ids)
 
 
-_slots = threading.BoundedSemaphore(2)   # at most two discovery runs (different users) at once on the small server
+_slots = threading.BoundedSemaphore(1)   # one discovery run at a time on the 512 MB free server (others wait their turn)
 
 
 def run(task=None, trigger: str = "manual") -> dict:

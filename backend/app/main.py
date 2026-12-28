@@ -93,14 +93,26 @@ CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe
 CSP_CAPTCHA = CSP.replace("script-src 'self'", "script-src 'self' https://challenges.cloudflare.com") + \
     "; frame-src https://challenges.cloudflare.com"
 _rate: dict[str, deque] = defaultdict(deque)
-_rate_cfg = {"t": 0.0, "limit": 300}
+_rate_cfg = {"t": 0.0, "limit": 600}
+
+
+def rate_key(request: Request, user: dict | None) -> str:
+    """Per signed-in device (session), so people sharing one login don't use up each other's budget;
+    anonymous visitors are counted per network address."""
+    sess = getattr(request.state, "session", None)
+    if user and sess:
+        return f"s{sess['id']}"
+    if user:
+        return f"u{user['id']}"
+    return f"ip{auth.ip_hash(security.client_ip(request) or '?')}"
 
 
 def _rate_limited(key: str) -> bool:
     now = time.time()
     if now - _rate_cfg["t"] > 30:
         try:
-            _rate_cfg.update(t=now, limit=int(entitlements.system()["api_rate_limit_per_minute"]))
+            lim = int(entitlements.system()["api_rate_limit_per_minute"])
+            _rate_cfg.update(t=now, limit=600 if lim == 300 else lim)   # 300 was the old default; stored copies get the new one
         except Exception:
             pass
     q = _rate[key]
@@ -131,9 +143,9 @@ async def guard(request: Request, call_next):
             is_staff = bool(user and user["role"] in auth.STAFF_ROLES)
             if not is_public and not is_staff and entitlements.system()["maintenance_mode"]:
                 return JSONResponse({"detail": entitlements.system()["maintenance_message"], "maintenance": True}, 503)
-            ip = security.client_ip(request) or "?"
-            if settings.env != "test" and _rate_limited(f"u{user['id']}" if user else f"ip{auth.ip_hash(ip)}"):
-                return JSONResponse({"detail": "Too many requests. Please slow down."}, 429)
+            if settings.env != "test" and _rate_limited(rate_key(request, user)):
+                return JSONResponse({"detail": "Too many requests at once. Please wait a few seconds and try again.", "code": "rate_limited",
+                                     "retry_after": 10}, 429, headers={"Retry-After": "10"})
         response = await call_next(request)
     finally:
         reset(tokens)

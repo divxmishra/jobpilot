@@ -119,11 +119,11 @@ function pollDiscovery(id) {
     try {
       const t = await get(`/api/tasks/${id}`);
       discovery.task = t; emitDiscovery();
-      if (["queued", "running"].includes(t.status)) { discPoll = setTimeout(tick, 1500); return; }
+      if (["queued", "running"].includes(t.status)) { discPoll = setTimeout(tick, document.hidden ? 15000 : 3500); return; }
       refreshCounts();
       if (t.status === "succeeded") toast("Discovery finished.", "success");
       else if (t.status === "failed") toast("Discovery failed. Your existing results were kept.", "error");
-    } catch { discPoll = setTimeout(tick, 4000); }
+    } catch { discPoll = setTimeout(tick, 10000); }
   };
   discPoll = setTimeout(tick, 1000);
 }

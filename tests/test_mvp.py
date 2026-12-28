@@ -525,3 +525,19 @@ def test_sigv4_query_is_encoded_once():
     assert backups.canonical_query_string("prefix=a b&x=1") == "prefix=a%20b&x=1"
     # AWS SigV4 reference example (GET with query): canonical query must be sorted & singly encoded
     assert backups.canonical_query_string("max-keys=2&prefix=J") == "max-keys=2&prefix=J"
+
+
+def test_rate_limit_is_per_device_not_per_shared_login():
+    from types import SimpleNamespace
+    from app import main
+    user = {"id": 7}
+    a = SimpleNamespace(state=SimpleNamespace(session={"id": "sess-A"}), headers={}, client=None)
+    b = SimpleNamespace(state=SimpleNamespace(session={"id": "sess-B"}), headers={}, client=None)
+    assert main.rate_key(a, user) != main.rate_key(b, user)          # two people on the shared login don't share a budget
+    anon = SimpleNamespace(state=SimpleNamespace(session=None), headers={"cf-connecting-ip": "203.0.113.9"}, client=None)
+    assert main.rate_key(anon, None).startswith("ip")
+    main._rate.clear()
+    main._rate_cfg.update(t=10**12, limit=3)                          # freeze the configured limit for this check
+    assert [main._rate_limited("k") for _ in range(4)] == [False, False, False, True]
+    main._rate.clear()
+    main._rate_cfg.update(t=0.0, limit=600)

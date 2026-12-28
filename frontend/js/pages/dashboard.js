@@ -98,7 +98,7 @@ export async function render(ctx) {
   const offDisc = onDiscovery(async (task) => {
     paintStatus(task);
     const running = task && ["queued", "running"].includes(task.status);
-    if (running && !liveTimer) liveTimer = setInterval(refresh, 5000);
+    if (running && !liveTimer) liveTimer = setInterval(() => { if (!document.hidden) refresh(); }, 15000);   // new results every 15 s, paused in hidden tabs
     if (!running && liveTimer) { clearInterval(liveTimer); liveTimer = null; refresh(); }
   });
   async function refresh() {

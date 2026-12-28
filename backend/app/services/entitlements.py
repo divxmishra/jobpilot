@@ -72,7 +72,7 @@ DEFAULT_SYSTEM = {
     "trial_plan_code": "pro",
     "trial_reminder_days": 3,
     "analytics_level": "standard",      # standard | minimal | off
-    "api_rate_limit_per_minute": 300,
+    "api_rate_limit_per_minute": 600,   # per signed-in device (session) or per network for visitors
     "global_ai_monthly_budget_inr": 300.0,
     "feature_flags": {"discovery": True, "outreach": True, "browser_prep": True, "ai": True, "demo": True,
                       "google_login": True, "career_roadmap": True, "support": True},
