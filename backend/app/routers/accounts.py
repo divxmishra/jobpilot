@@ -40,13 +40,14 @@ def _base_url(request: Request) -> str:
 
 
 # ================================================================ public
-@router.get("/health", include_in_schema=False)
+@router.api_route("/health", methods=["GET", "HEAD"], include_in_schema=False)
 def health_min():
-    """Lightweight liveness probe for uptime monitors: no DB query, no internal details."""
+    """Lightweight liveness probe for uptime monitors: no DB query, no internal details.
+    Accepts HEAD too, because monitors such as UptimeRobot check with HEAD requests."""
     return {"status": "ok"}
 
 
-@router.get("/api/health")
+@router.api_route("/api/health", methods=["GET", "HEAD"])
 def health():
     """Application + database + backup status (no secrets, no internal paths). This reports current state only:
     it does not guarantee uptime or that data persists across deploys."""
