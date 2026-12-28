@@ -244,7 +244,7 @@ FRONTEND = settings.frontend_dir
 app.mount("/static", StaticFiles(directory=FRONTEND), name="static")
 
 
-@app.get("/{full_path:path}", include_in_schema=False)
+@app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)   # HEAD: uptime monitors
 def spa(full_path: str):
     if full_path.startswith("api/"):
         raise HTTPException(404, "Not found")

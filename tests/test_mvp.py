@@ -545,6 +545,6 @@ def test_rate_limit_is_per_device_not_per_shared_login():
 
 def test_health_answers_head_for_uptime_monitors(app_env):
     with new_client() as c:
-        for path in ("/health", "/api/health"):
+        for path in ("/health", "/api/health", "/", "/login", "/explore"):
             assert c.head(path).status_code == 200            # UptimeRobot checks with HEAD
             assert c.get(path).status_code == 200
