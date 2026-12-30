@@ -22,7 +22,7 @@ WEIGHTS = {"required_skills": 35, "preferred_skills": 10, "keywords": 15, "exper
 SENIORITY_LEVEL = {"intern": 0, "entry": 0, "mid": 2, "senior": 3, "lead": 4, "director": 4}
 TRANSFERABLE_CREDIT = 0.25
 MATCH_THRESHOLD = 40.0      # minimum match (owner decision 2026-12-10); not user- or AI-adjustable
-FRESH_DAYS = 7              # a "verified recent" job was originally posted within this many days
+FRESH_DAYS = 30             # a recent job was originally posted within this many days (widened from 7 on 2026-12-31)
 FRESHER_MAX_YEARS = 2       # freshers may be shown roles asking up to this many years when freshers are explicitly eligible
 EXPLICIT_MANDATORY = re.compile(r"\b(must|mandatory|essential|required|requirement|non[- ]negotiable)\b", re.I)
 INDIA_REMOTE_OK = ("india", "anywhere", "worldwide", "global", "apac", "asia")
@@ -109,7 +109,7 @@ def evaluate_gates(job: dict, req: dict, vp: dict, prefs: dict, confirmations: d
     else:
         gates.append(_gate("freshness", f"Posted within {FRESH_DAYS} days", "pass" if age <= FRESH_DAYS else "warning",
                            f"Originally posted {age} day(s) ago ({job['posted_at'][:10]})"
-                           + ("" if age <= FRESH_DAYS else " — older than 7 days, so not shown as a fresh recommendation")))
+                           + ("" if age <= FRESH_DAYS else f" — older than {FRESH_DAYS} days, so not shown as a recommendation")))
 
     # 3. Experience requirement
     e = req.get("experience", {})

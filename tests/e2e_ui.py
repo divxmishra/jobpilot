@@ -304,7 +304,7 @@ def main():
             page.screenshot(path=SHOTS / "04-dashboard.png", full_page=True)
         s_apply()
 
-        @step("Tailor Resume (score above 8.0) → side-by-side → approve → rename")
+        @step("Tailor Resume (any Recommended job) → side-by-side → approve → rename")
         def s_tailor():
             page.goto(BASE + "/app")
             card = page.locator("article.jc").first

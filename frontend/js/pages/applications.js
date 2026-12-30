@@ -5,6 +5,9 @@ import { del, get, patch, post, upload } from "../api.js";
 import { badge, callout, confirmDialog, copyButton, emptyState, errorState, loading, modal, toast, withBusy } from "../ui/components.js";
 import { notesPanel } from "./dashboard.js";
 
+// Today's date in the user's own time zone (toISOString() is UTC, which shows yesterday in India before 5:30 am).
+function localToday() { const d = new Date(); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); }
+
 const ORDER = ["prepared", "applied", "assessment", "interview", "shortlisted", "offer", "rejected", "withdrawn"];
 
 export async function render(ctx) {
@@ -58,7 +61,7 @@ export async function render(ctx) {
 
   function addManual() {
     const f = { company: h("input", { id: "ma-co", required: true, maxlength: 200 }), title: h("input", { id: "ma-ti", required: true, maxlength: 200 }),
-      url: h("input", { id: "ma-url", type: "url", placeholder: "https://", maxlength: 2000 }), date: h("input", { id: "ma-date", type: "date", value: new Date().toISOString().slice(0, 10) }),
+      url: h("input", { id: "ma-url", type: "url", placeholder: "https://", maxlength: 2000 }), date: h("input", { id: "ma-date", type: "date", value: localToday() }),
       status: h("select", { id: "ma-st" }, ORDER.map((s) => h("option", { value: s, selected: s === "applied" }, (data?.statuses || {})[s] || s))) };
     const err = h("div", { role: "alert" });
     const m = modal({ title: "Add application", body: h("div", { class: "stack" },

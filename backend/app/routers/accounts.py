@@ -2,6 +2,8 @@
 support tickets and Career Roadmap."""
 from __future__ import annotations
 
+import re
+
 import shutil
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -187,6 +189,8 @@ def register(body: RegisterIn, request: Request, response: Response):
     errors: dict[str, str] = {}
     if not name:
         errors["name"] = "Enter your full name"
+    elif NAME_BAD.search(name):
+        errors["name"] = "Use letters, spaces and common punctuation only (no < > { } characters)"
     if not auth.EMAIL_RE.match(email):
         errors["email"] = "Enter a valid email address"
     phone, perr = security.normalize_phone(body.phone)
@@ -619,12 +623,17 @@ def account(request: Request):
             "password_requirements": [r[1] for r in security.REQUIREMENTS]}
 
 
+NAME_BAD = re.compile(r"[<>{}\[\]\\|`$^=~]|https?://|www\.", re.I)   # names are shown everywhere; keep them plain text
+
+
 @router.patch("/api/account")
 def patch_account(body: AccountPatch):
     fields = {}
     if body.name is not None:
         if not body.name.strip():
             raise HTTPException(422, "Enter your full name")
+        if NAME_BAD.search(body.name):
+            raise HTTPException(422, "Use letters, spaces and common punctuation only (no < > { } characters)")
         fields["name"] = body.name.strip()
     if body.analytics_opt_out is not None:
         fields["analytics_opt_out"] = 1 if body.analytics_opt_out else 0

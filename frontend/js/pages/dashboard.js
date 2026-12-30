@@ -14,7 +14,7 @@ const SECONDARY = [
   ["submitted", "Submitted by You", "briefcase"], ["shortlisted", "Shortlisted", "bookmark"],
   ["near_match", "Near Match", "target"], ["rejected", "Rejected / Not Eligible", "xCircle"],
 ];
-const MORE_VIEWS = [["dismissed", "Dismissed"], ["closed", "Closed"], ["older", "Older than 7 days"]];
+const MORE_VIEWS = [["dismissed", "Dismissed"], ["closed", "Closed"], ["older", "Older than 30 days"]];
 const MODE = { remote: "Remote", hybrid: "Hybrid", onsite: "On-site" };
 const PAGE = 20;
 
@@ -32,7 +32,7 @@ export async function render(ctx) {
   const listEl = h("section", { class: "dash-list", "aria-live": "polite" });
   const analyticsEl = h("details", { class: "card analytics-panel", id: "analytics" },
     h("summary", null, icon("chart", 18), h("span", null, "Analytics & skill gaps"), h("span", { class: "grow" }), icon("chevronDown", 16)));
-  const name = (dash.profile?.name || ctx.session.user?.name || "").split(" ")[0];
+  const name = (ctx.session.user?.name || dash.profile?.name || "").split(" ")[0];   // the account name, same as the sidebar and menu
   mount(root, h("div", { class: "page dashboard" },
     h("div", { class: "page-head compact" }, h("div", null, h("h1", null, name ? `Hello, ${name}` : "Dashboard"),
       h("p", { class: "muted small" }, "Jobs where you actually fit — verified, explained and ranked."))),
@@ -82,6 +82,8 @@ export async function render(ctx) {
         failed.length ? h("span", { class: "badge b-warning", title: failed.map((f) => `${f.name}: ${f.error}`).join("\n") }, icon("alert", 12),
           `Incomplete coverage · ${failed.length} source${failed.length > 1 ? "s" : ""} unavailable`) : null,
         h("span", { class: "xs muted" }, "Runs automatically every 24 hours")));
+      if (st.ai_status === "failed") parts.push(callout("warn", h("span", null, h("strong", null, "AI unavailable — keywords only. "),
+        "The last search couldn't reach the AI service, so only keyword matching was used. Results may miss related job titles.")));
       if (st.search_mode) parts.push(h("div", { class: "xs muted" }, `Search: ${st.search_mode}`,
         st.ai_matches != null ? ` · ${st.keyword_matches ?? 0} keyword matches, ${st.ai_matches} more found by AI` : "",
         st.skipped_low_score ? ` · ${st.skipped_low_score} below 4.0/10 not saved` : ""));
@@ -125,12 +127,12 @@ export async function render(ctx) {
 
   function viewTitle() {
     return ({ recommended: "Recommended Jobs", pending: "Pending Verification", near_match: "Near Match", rejected: "Rejected / Not Eligible",
-      shortlisted: "Shortlisted", dismissed: "Dismissed", closed: "Closed", older: "Older than 7 days" })[view] || "Jobs";
+      shortlisted: "Shortlisted", dismissed: "Dismissed", closed: "Closed", older: "Older than 30 days" })[view] || "Jobs";
   }
   function viewHint() {
     return ({ pending: "Apply stays disabled until verification passes.", near_match: "Eligible, but below the 4.0/10 minimum. Not recommended.",
       rejected: "These failed a hard requirement — the exact reason is shown on each job.", closed: "Closure was verified on the source.",
-      older: "Matches whose original posting date is more than 7 days ago.", dismissed: "Hidden from recommendations. History is kept." })[view];
+      older: "Matches whose original posting date is more than 30 days ago.", dismissed: "Hidden from recommendations. History is kept." })[view];
   }
 
   function listHead(total) {
@@ -260,7 +262,7 @@ export async function render(ctx) {
     const domain = (m.components || []).find((c) => c.id === "domain");
     const recommended = ["qualified", "shortlisted"].includes(j.status);
     const link = j.apply_url || j.source_url;
-    const canTailor = recommended && (j.match_score || 0) >= 80;
+    const canTailor = recommended;   // every Recommended job can be tailored (truthfully, from confirmed facts)
     const app = j.application;
     const actions = h("div", { class: "jc-actions" },
       recommended ? (j.status === "shortlisted"
@@ -269,7 +271,7 @@ export async function render(ctx) {
       j.status === "dismissed" ? h("button", { class: "btn btn-sm", onclick: (e) => withBusy(e.currentTarget, () => decide(j, "reset", card)) }, "Restore")
         : h("button", { class: "btn btn-sm btn-ghost", onclick: (e) => withBusy(e.currentTarget, () => decide(j, "dismiss", card)) }, icon("x", 14), "Dismiss"),
       h("span", { class: "grow" }),
-      h("button", { class: "btn btn-sm", disabled: !canTailor, title: canTailor ? "Generate a truthful tailored resume" : "Available for recommended jobs above 8.0/10",
+      h("button", { class: "btn btn-sm", disabled: !canTailor, title: canTailor ? "Generate a truthful tailored resume" : "Available once a job is Recommended (eligible and verified)",
         onclick: (e) => withBusy(e.currentTarget, () => tailor(j)) }, icon("sparkle", 14), "Tailor Resume"),
       app ? h("a", { class: "btn btn-sm btn-primary", href: `/app/applications?open=${app.id}` }, "View application")
         : h("button", { class: "btn btn-sm btn-primary", disabled: !(recommended && link), title: !link ? "No Application Link" : recommended ? "Open the official application page" : "Apply is disabled until eligibility and verification pass",
@@ -316,11 +318,14 @@ export async function render(ctx) {
   }
 
   async function apply(j, link) {
-    const win = window.open("about:blank", "_blank", "noopener");   // opened synchronously from the click (popup blockers)
+    // Open the tab synchronously from the click (popup blockers), without "noopener" — that makes window.open return
+    // null and used to leave an extra blank tab. Cut the opener link by hand instead (same protection).
+    const win = window.open("", "_blank");
+    if (win) win.opener = null;
     let a;
     try { a = await post("/api/applications", { job_id: j.id }); }
     catch (e) { win?.close(); throw e; }
-    if (win) win.location.href = link; else window.open(link, "_blank", "noopener");
+    if (win) win.location.replace(link); else window.open(link, "_blank", "noopener");
     applyDialog(a);
   }
 

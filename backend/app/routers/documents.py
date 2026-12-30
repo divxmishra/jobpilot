@@ -24,7 +24,7 @@ APP_STATUSES = {"prepared": "Application Started", "applied": "Applied", "assess
                 "shortlisted": "Shortlisted", "offer": "Offer", "rejected": "Rejected", "withdrawn": "Withdrawn"}
 
 
-TAILOR_MIN_SCORE = 80.0   # spec 11.4: score above 8.0/10 (plus eligibility and verification)
+TAILOR_MIN_SCORE = 40.0   # any Recommended job (eligible, verified, 4.0+/10); was 8.0, lowered 2026-12-31 because real scores rarely reached it
 
 
 class ResumeRename(BaseModel):
@@ -44,7 +44,7 @@ def generate(job_id: str):
     if j["status"] not in ("qualified", "shortlisted"):
         raise HTTPException(409, f"Tailoring is only available for recommended jobs. This job is '{j['status_label']}'.")
     if (j.get("match_score") or 0) < TAILOR_MIN_SCORE:
-        raise HTTPException(409, f"Tailoring is available for matches above 8.0/10. This job scores {(j.get('match_score') or 0) / 10:.1f}/10.")
+        raise HTTPException(409, f"Tailoring is available for Recommended jobs scoring 4.0/10 or more. This job scores {(j.get('match_score') or 0) / 10:.1f}/10.")
 
     entitlements.check("resumes_count")
     entitlements.consume("resume_generation")

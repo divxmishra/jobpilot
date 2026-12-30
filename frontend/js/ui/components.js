@@ -8,7 +8,7 @@ const STATUS = {
   new: ["Pending Verification", "b-warning", "help"], needs_review: ["Pending Verification", "b-warning", "alert"], qualified: ["Recommended", "b-success", "checkCircle"],
   near_match: ["Near Match", "b-neutral", "target"], below_threshold: ["Near Match", "b-neutral", "target"],
   not_eligible: ["Rejected / Not Eligible", "b-danger", "xCircle"], shortlisted: ["Shortlisted", "b-brand", "bookmark"], dismissed: ["Dismissed", "b-neutral", "x"],
-  expired: ["Closed", "b-neutral", "clock"], stale: ["Older than 7 days", "b-neutral", "clock"], error: ["Error", "b-danger", "alert"],
+  expired: ["Closed", "b-neutral", "clock"], stale: ["Older than 30 days", "b-neutral", "clock"], error: ["Error", "b-danger", "alert"],
   draft: ["Awaiting Review", "b-warning", "file"], approved: ["Approved", "b-success", "check"], superseded: ["Previous version", "b-neutral", "layers"],
   prepared: ["Application Started", "b-info", "briefcase"], applied: ["Applied", "b-brand", "check"], assessment: ["Assessment", "b-info", "file"], interview: ["Interview", "b-success", "users"],
   offer: ["Offer", "b-success", "checkCircle"], rejected: ["Rejected", "b-danger", "xCircle"], withdrawn: ["Withdrawn", "b-neutral", "x"],

@@ -779,8 +779,11 @@ def test_migrations_are_additive(app_env):
 def test_sql_injection_and_xss_inputs_are_inert(client_factory):
     from app import db
     c = client_factory()
-    r = reg(c, "inj@example.com", name="<script>alert(1)</script>'); DROP TABLE users;--")
+    # markup in names is now refused outright (names are shown everywhere as plain text)
+    assert reg(c, "xss@example.com", name="<script>alert(1)</script>").status_code == 422
+    # SQL-style text without markup characters is accepted and stored as plain, inert text
+    r = reg(c, "inj@example.com", name="Robert'); DROP TABLE users;--")
     assert r.status_code == 200
-    assert db.query_one("SELECT name FROM users WHERE email = 'inj@example.com'")["name"].startswith("<script>")  # stored as inert text
+    assert db.query_one("SELECT name FROM users WHERE email = 'inj@example.com'")["name"].startswith("Robert'); DROP")
     assert db.query_one("SELECT COUNT(*) n FROM users")["n"] >= 1
     assert c.post("/api/auth/login", json={"email": "' OR 1=1 --@x.io", "password": "x"}).status_code in (401, 422)

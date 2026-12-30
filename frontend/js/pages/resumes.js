@@ -51,7 +51,7 @@ export async function render(ctx) {
         h("div", { class: "stack" },
           h("section", { class: "card card-pad stack" }, h("div", { class: "row-between" }, h("h2", { class: "h3" }, "Tailored resumes"), h("span", { class: "count-chip" }, String(tailored.length))),
             tailored.length ? h("div", { class: "res-list" }, tailored.map(tailoredRow)) :
-              emptyState({ icon: "file", title: "No tailored resumes yet", body: "Open a recommended job scoring above 8.0/10 and choose Tailor Resume." }),
+              emptyState({ icon: "file", title: "No tailored resumes yet", body: "Open any Recommended job on the Dashboard and choose Tailor Resume." }),
             previous.length ? h("details", { class: "small" }, h("summary", null, `Previous versions (${previous.length})`), h("div", { class: "res-list" }, previous.map(tailoredRow))) : null),
           h("section", { class: "card card-pad stack", id: "skills" }, h("h2", { class: "h3" }, "Skill gaps & learning roadmap"), skillsEl)),
         h("div", { class: "stack" },
@@ -65,7 +65,7 @@ export async function render(ctx) {
             originals.length > 1 ? h("details", { class: "small" }, h("summary", null, `Previous uploads (${originals.length - 1})`),
               h("ul", { class: "src-list" }, originals.slice(1).map((u) => h("li", null, h("a", { href: `/api/profile/uploads/${u.id}/download` }, u.filename), h("span", { class: "xs muted" }, ` · ${fmt.date(u.created_at)}`))))) : null),
           h("section", { class: "card card-pad" }, h("h3", null, "How tailoring works"), h("ul", { class: "evidence-list small" },
-            h("li", null, "Available for recommended jobs scoring above 8.0/10."),
+            h("li", null, "Available for every Recommended job (eligible, verified, 4.0/10 or more)."),
             h("li", null, "Uses only details you confirmed. Wording improves; facts never change."),
             h("li", null, "Every new version starts as Awaiting Review and is used only after you approve it."),
             h("li", null, "Single-column ATS-friendly layout, PDF and DOCX.")))))));

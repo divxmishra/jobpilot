@@ -3,7 +3,7 @@ job-board APIs (Greenhouse, Lever, Ashby) and Remotive searches built from the u
 
 Rules (approved spec, Part 8):
 - Sources fail independently: limited retries, failures are reported, other sources continue.
-- Verified recent = original posting date within 7 days; undated jobs are kept but labelled.
+- Recent = original posting date within 30 days (evaluation.FRESH_DAYS); undated jobs are kept but labelled.
 - Existing results are never deleted when a run fails.
 - One run per user at a time (tasks.submit unique=True).
 - Automatic discovery every 24 hours.
@@ -265,15 +265,31 @@ def _run(task=None, trigger: str = "manual") -> dict:
             stats["keyword_matches"] = stats.get("keyword_matches", 0) + sum(1 for _, kw in seen if kw)
         # ---- phase 2: AI reviews the titles keywords missed (one batched call per ~120 titles; skipped without AI)
         approved: dict[str, str] = {}
-        if others and not (task and task.cancelled()):
+        report: dict = {"batches": 0, "ok_batches": 0, "error": None}
+        ai_on = ai.status()["active"]
+        if others and ai_on and not (task and task.cancelled()):
             if task:
                 task.progress(0.38, f"AI is reviewing {len(others)} other job titles")
             titles = list(others.values())[:600]
-            for idx, why in ai.classify_titles(prefs.get("target_roles") or [], titles).items():
+            for idx, why in ai.classify_titles(prefs.get("target_roles") or [], titles, report).items():
                 approved[titles[idx].lower()] = why
-        stats["ai_reviewed_titles"] = len(others) if ai.status()["active"] else 0
+        stats["ai_reviewed_titles"] = len(others) if report["ok_batches"] else 0
         stats["ai_matches"] = len(approved)
-        stats["search_mode"] = "hybrid (keywords + AI)" if ai.status()["active"] else "keywords only (AI not configured)"
+        # Say what actually happened, not just whether a key exists.
+        if not ai_on:
+            stats["ai_status"], stats["search_mode"] = "off", "keywords only (AI not configured)"
+        elif report["batches"] and not report["ok_batches"]:
+            stats["ai_status"] = "failed"
+            stats["search_mode"] = "keywords only — AI unavailable"
+            stats["ai_error"] = report["error"]
+            audit.log("failure", "ai_unavailable", f"AI title review failed ({report['error']}); this run used keywords only.",
+                      level="warning", notify=True, link="/app")
+        elif report["batches"] and report["ok_batches"] < report["batches"]:
+            stats["ai_status"], stats["search_mode"] = "partial", "hybrid (keywords + AI, some AI batches failed)"
+        elif report["batches"]:
+            stats["ai_status"], stats["search_mode"] = "ok", "hybrid (keywords + AI)"
+        else:
+            stats["ai_status"], stats["search_mode"] = "idle", "hybrid (keywords + AI) — no extra titles needed AI review"
         # ---- phase 3: fetch details, score against the resume, keep only jobs scoring at least the minimum
         for i, c in enumerate(plan):
             if task and task.cancelled():

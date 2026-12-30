@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
 import threading
 import time
 from collections import defaultdict, deque
@@ -9,6 +11,8 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import PlainTextResponse, Response
+from starlette.routing import Match
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -60,6 +64,9 @@ async def lifespan(app: FastAPI):
     recovery = backups.startup_recover() if settings.env != "test" else {"local_state": "skipped (test)", "restored": False}
     db.migrate()
     entitlements.seed_plans()
+    from .config import CLEANED_ENV
+    if CLEANED_ENV:
+        log.warning("Removed stray spaces/line breaks from these settings: %s", ", ".join(CLEANED_ENV))
     for note in auth.provision_env_accounts():
         log.info("env accounts: %s", note)
     tasks.mark_interrupted()
@@ -124,6 +131,16 @@ def _rate_limited(key: str) -> bool:
     return False
 
 
+def _api_route_exists(scope) -> bool:
+    for r in app.router.routes:
+        if getattr(r, "name", "") == "spa":
+            continue
+        match, _ = r.matches(scope)
+        if match != Match.NONE:
+            return True
+    return False
+
+
 @app.middleware("http")
 async def guard(request: Request, call_next):
     path = request.url.path
@@ -137,6 +154,8 @@ async def guard(request: Request, call_next):
         if path.startswith("/api/"):
             is_public = any(path == p or path.startswith(p) for p in PUBLIC_API)
             if not is_public and not user:
+                if not _api_route_exists(request.scope):
+                    return JSONResponse({"detail": "Not found"}, 404)   # unknown address: say so, don't ask to sign in
                 return JSONResponse({"detail": "Sign in required"}, 401)
             if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.headers.get("x-requested-with") != "JobPilot":
                 return JSONResponse({"detail": "Missing X-Requested-With header"}, 403)
@@ -244,9 +263,36 @@ FRONTEND = settings.frontend_dir
 app.mount("/static", StaticFiles(directory=FRONTEND), name="static")
 
 
+SITE_URL = os.getenv("JOBPILOT_PUBLIC_URL", "https://jobpilot-xg5p.onrender.com").rstrip("/")
+# Pages the single-page app knows (mirrors frontend/js/main.js). Anything else gets a real 404 status.
+KNOWN_PAGES = re.compile(r"^(|login|register|forgot-password|reset-password|verify-email|setup-owner|privacy|terms|demo"
+                         r"|explore(/(dashboard|resumes|applications|profile|settings))?|app(/.*)?|admin(/.*)?)/?$")
+PUBLIC_PAGES = ("", "explore", "login", "register", "privacy", "terms")
+
+
+@app.api_route("/robots.txt", methods=["GET", "HEAD"], include_in_schema=False)
+def robots():
+    return PlainTextResponse(f"User-agent: *\nAllow: /\nDisallow: /app\nDisallow: /admin\nDisallow: /api/\n\nSitemap: {SITE_URL}/sitemap.xml\n")
+
+
+@app.api_route("/sitemap.xml", methods=["GET", "HEAD"], include_in_schema=False)
+def sitemap():
+    urls = "".join(f"<url><loc>{SITE_URL}/{p}</loc></url>" for p in PUBLIC_PAGES)
+    return Response(f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{urls}</urlset>',
+                    media_type="application/xml")
+
+
+@app.api_route("/favicon.ico", methods=["GET", "HEAD"], include_in_schema=False)
+def favicon():
+    return FileResponse(FRONTEND / "assets" / "favicon.ico", media_type="image/x-icon", headers={"Cache-Control": "public, max-age=86400"})
+
+
 @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)   # HEAD: uptime monitors
 def spa(full_path: str):
     if full_path.startswith("api/"):
         raise HTTPException(404, "Not found")
     page = "admin.html" if full_path == "admin" or full_path.startswith("admin/") else "index.html"
-    return FileResponse(FRONTEND / page, headers={"Cache-Control": "no-cache"})
+    # Unknown pages still render the app's friendly "Page not found" screen, but with a real 404 status
+    # (search engines and link checkers treat 200 as "this page exists").
+    status = 200 if KNOWN_PAGES.match(full_path) else 404
+    return FileResponse(FRONTEND / page, status_code=status, headers={"Cache-Control": "no-cache"})

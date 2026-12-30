@@ -75,7 +75,7 @@ Full-time.""")
     assert weak["status"] == "near_match" and weak["status_label"] == "Near Match"
     assert "4.0/10" in weak["decision_reason"]
     prefs = fresh.get("/api/preferences").json()
-    assert prefs["match_threshold"] == 40 and prefs["max_job_age_days"] == 7
+    assert prefs["match_threshold"] == 40 and prefs["max_job_age_days"] == 30
     counts = fresh.get("/api/jobs?view=near_match").json()["counts"]
     assert counts["near_match"] == 1 and counts["rejected"] == 0                  # low score is not a rejection
 
@@ -106,11 +106,11 @@ def test_remote_abroad_requires_india_confirmation(fresh):
 
 def test_posting_age_rules(fresh):
     setup_profile(fresh, experienced_text())
-    old = (date.today() - timedelta(days=20)).isoformat()
+    old = (date.today() - timedelta(days=45)).isoformat()
     r = fresh.post("/api/jobs/manual", json={"title": "Senior Backend Engineer", "company": "Old Co", "location": "Bengaluru, India",
                                              "description": JD_SENIOR, "posted_at": old})
     job = fresh.post(f"/api/jobs/{r.json()['job']['id']}/confirm-gate", json={"key": "posting_status"}).json()
-    assert job["status"] == "stale" and job["status_label"] == "Older than 7 days"   # not a fresh recommendation, not Closed
+    assert job["status"] == "stale" and job["status_label"] == "Older than 30 days"   # not a fresh recommendation, not Closed
     undated = add_job(fresh, "Senior Backend Engineer", "Undated Co", JD_SENIOR)
     assert undated["status"] == "qualified"
     lst = fresh.get("/api/jobs?view=recommended_undated").json()
@@ -228,19 +228,21 @@ def test_apply_needs_official_link(fresh):
     assert r.status_code == 409 and "No Application Link" in r.json()["detail"]
 
 
-def test_tailoring_requires_score_above_8(fresh):
+def test_tailoring_available_for_every_recommended_job(fresh):
     setup_profile(fresh, experienced_text())
     job = add_job(fresh, "Senior Backend Engineer", "Initech", JD_SENIOR, url="https://x.example/j/1")
-    if job["match_score"] < 80:
-        assert fresh.post(f"/api/jobs/{job['id']}/resumes").status_code == 409
-    else:
-        assert fresh.post(f"/api/jobs/{job['id']}/resumes").status_code == 200
+    assert job["status"] == "qualified"
+    assert fresh.post(f"/api/jobs/{job['id']}/resumes").status_code == 200
+    weak = add_job(fresh, "Backend Engineer", "Globex", "Backend Engineer\nRequirements\n- Python\n- Kotlin, Rust, Go, Elixir, Scala, Haskell and Erlang\n"
+                   "- Terraform, Ansible, Kafka, Spark\nFull-time.")
+    assert weak["status"] == "near_match"
+    assert fresh.post(f"/api/jobs/{weak['id']}/resumes").status_code == 409     # not recommended -> no tailoring
 
 
 # ------------------------------------------------------------------ discovery from the server-side registry
 def _fake_boards(fail=("brokenco",)):
     today = date.today().isoformat()
-    old = (date.today() - timedelta(days=30)).isoformat()
+    old = (date.today() - timedelta(days=45)).isoformat()
     desc = JD_SENIOR.replace("\n", "<br>")
 
     def fetch_json(url):
@@ -493,8 +495,10 @@ def test_hybrid_search_keywords_plus_ai_and_low_scores_not_saved(fresh, monkeypa
     discovery._cache.clear()
     seen = {}
 
-    def fake_classify(roles, titles):
+    def fake_classify(roles, titles, report=None):
         seen["titles"] = list(titles)
+        if report is not None:
+            report.update(batches=1, ok_batches=1, error=None)
         return {i: "Builds backend APIs" for i, t in enumerate(titles) if "API" in t}
     monkeypatch.setattr(ai, "classify_titles", fake_classify)
     monkeypatch.setattr(ai, "status", lambda: {"active": True, "model": "test"})

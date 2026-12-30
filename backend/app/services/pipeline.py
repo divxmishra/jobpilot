@@ -17,7 +17,7 @@ JOB_COLUMNS = ["company", "title", "location", "work_mode", "employment_type", "
 # Internal keys are kept for compatibility; labels follow the approved categories.
 STATUS_LABELS = {"new": "Pending Verification", "needs_review": "Pending Verification", "qualified": "Recommended",
                  "near_match": "Near Match", "below_threshold": "Near Match", "not_eligible": "Rejected / Not Eligible",
-                 "shortlisted": "Shortlisted", "dismissed": "Dismissed", "expired": "Closed", "stale": "Older than 7 days",
+                 "shortlisted": "Shortlisted", "dismissed": "Dismissed", "expired": "Closed", "stale": "Older than 30 days",
                  "error": "Error"}
 NOTIFY_SCORE = 80.0   # in-app notification for new matches of 8+/10
 

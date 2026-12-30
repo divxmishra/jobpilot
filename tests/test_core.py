@@ -423,7 +423,7 @@ def test_ai_gemini_then_groq_fallback(fresh, monkeypatch):
     monkeypatch.setattr(settings, "groq_api_key", "test-groq-key")
     calls = []
 
-    def fake_call(system, user, provider):
+    def fake_call(system, user, provider, max_tokens=1500):
         calls.append(provider)
         if provider == "gemini":
             raise RuntimeError("rate limited by provider (429)")

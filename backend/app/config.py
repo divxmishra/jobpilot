@@ -31,6 +31,28 @@ def _load_dotenv(path: Path) -> None:
 _load_dotenv(ROOT / ".env")
 
 
+APP_ENV_PREFIXES = ("JOBPILOT_", "BACKUP_", "AI_", "GEMINI_", "GROQ_", "SMTP_", "GOOGLE_", "TURNSTILE_", "OWNER_", "SHARED_")
+
+
+def _clean_env() -> list[str]:
+    """Values pasted into a hosting dashboard often carry an invisible trailing newline or spaces. In an HTTP header
+    that breaks the request (we saw it with the backup and Gemini keys), so clean every JobPilot setting once.
+    Passwords keep inner and edge spaces (only line breaks/tabs are removed); everything else is fully trimmed.
+    Returns the names that were cleaned (never the values)."""
+    cleaned = []
+    for k, v in list(os.environ.items()):
+        if not k.startswith(APP_ENV_PREFIXES):
+            continue
+        new = v.strip("\r\n\t") if k.endswith("PASSWORD") else v.strip()
+        if new != v:
+            os.environ[k] = new
+            cleaned.append(k)
+    return cleaned
+
+
+CLEANED_ENV = _clean_env()
+
+
 def _bool(name: str, default: bool = False) -> bool:
     v = os.getenv(name)
     if v is None:

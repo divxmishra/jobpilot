@@ -116,7 +116,7 @@ export async function render(ctx) {
         h("div", { class: "stack" },
           card("Original resume", h("div", { class: "res-row" }, h("div", { class: "res-icon" }, icon("lock", 16)),
             h("div", { class: "grow" }, h("div", { class: "strong" }, "sample_resume.pdf"), h("div", { class: "xs muted" }, "Uploaded 1 Dec · never modified")), act("View", "Viewing your resume"))),
-          card("How tailoring works", h("ul", { class: "evidence-list small" }, h("li", null, "Available for recommended jobs scoring above 8.0/10."),
+          card("How tailoring works", h("ul", { class: "evidence-list small" }, h("li", null, "Available for every Recommended job."),
             h("li", null, "Uses only details you confirmed. Facts never change."), h("li", null, "Every version waits for your approval."))))) ];
   }
 
