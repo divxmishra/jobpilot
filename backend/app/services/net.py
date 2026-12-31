@@ -16,7 +16,8 @@ from ..config import settings
 _host_last: dict[str, float] = {}
 _robots: dict[str, tuple[float, RobotFileParser | None]] = {}
 _lock = threading.Lock()
-MIN_INTERVAL = 1.0  # seconds between requests to the same host
+MIN_INTERVAL = 1.0      # seconds between requests to the same host (web pages)
+API_MIN_INTERVAL = 0.25  # official public job-board APIs are built for programmatic use: still polite, 4 req/s per host
 MAX_BYTES = 3_000_000       # HTML pages
 MAX_JSON_BYTES = 30_000_000  # official board APIs can return large listings
 
@@ -36,11 +37,11 @@ class FetchResult:
     robots_disallowed: bool = False
 
 
-def _wait_host(host: str) -> None:
+def _wait_host(host: str, interval: float = MIN_INTERVAL) -> None:
     with _lock:
         last = _host_last.get(host, 0)
-        delay = MIN_INTERVAL - (time.monotonic() - last)
-        _host_last[host] = max(time.monotonic(), last + MIN_INTERVAL)
+        delay = interval - (time.monotonic() - last)
+        _host_last[host] = max(time.monotonic(), last + interval)
     if delay > 0:
         time.sleep(delay)
 
@@ -105,7 +106,7 @@ def _guard(request) -> None:
 
 
 def fetch(url: str, *, check_robots: bool = True, accept: str = "text/html,application/json;q=0.9,*/*;q=0.5",
-          max_bytes: int = MAX_BYTES) -> FetchResult:
+          max_bytes: int = MAX_BYTES, interval: float = MIN_INTERVAL) -> FetchResult:
     p = urlparse(url)
     if p.scheme not in ("http", "https") or not p.netloc:
         return FetchResult(url, url, None, "", "", error="Invalid URL (must start with http:// or https://)")
@@ -119,7 +120,7 @@ def fetch(url: str, *, check_robots: bool = True, accept: str = "text/html,appli
             if check_robots and not robots_allowed(url, c):
                 return FetchResult(url, url, None, "", "", robots_disallowed=True,
                                    error="The site's robots.txt disallows automated access to this page")
-            _wait_host(host)
+            _wait_host(host, interval)
             with c.stream("GET", url) as r:
                 buf = bytearray()
                 for chunk in r.iter_bytes():
@@ -142,7 +143,7 @@ def fetch(url: str, *, check_robots: bool = True, accept: str = "text/html,appli
 
 def fetch_json(url: str) -> tuple[int | None, object | None, str | None]:
     """For official public job-board APIs (Greenhouse/Lever/Ashby/Remotive)."""
-    r = fetch(url, check_robots=False, accept="application/json", max_bytes=MAX_JSON_BYTES)
+    r = fetch(url, check_robots=False, accept="application/json", max_bytes=MAX_JSON_BYTES, interval=API_MIN_INTERVAL)
     if r.error:
         return None, None, r.error
     if r.status != 200:

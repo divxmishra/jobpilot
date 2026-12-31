@@ -88,3 +88,29 @@ def test_names_reject_markup(client_factory):
     assert r.status_code == 422 and "name" in r.json().get("errors", {})
     body["name"] = "Asha D'Souza-Rao"                                  # real names with punctuation still work
     assert c.post("/api/auth/register", json=body).status_code == 200
+
+
+def test_second_discovery_skips_known_jobs_without_refetching(fresh, monkeypatch):
+    from app.services import discovery, entitlements, net
+    today = date.today().isoformat()
+    desc = "Senior Backend Engineer<br>Requirements<br>- 4+ years of experience<br>- Python, FastAPI, PostgreSQL<br>- Docker, AWS, CI/CD<br>Full-time."
+    calls = {"detail": 0}
+
+    def boards(url):
+        if url.endswith("/boards/sk/jobs"):
+            return 200, {"jobs": [{"id": 1, "title": "Senior Backend Engineer", "location": {"name": "Bengaluru, India"}, "first_published": today}]}, None
+        if url.endswith("/boards/sk/jobs/1"):
+            calls["detail"] += 1
+            return 200, {"id": 1, "title": "Senior Backend Engineer", "location": {"name": "Bengaluru, India"}, "first_published": today,
+                         "absolute_url": "https://boards.greenhouse.io/sk/jobs/1", "content": desc, "company_name": "Sk"}, None
+        return 200, {"jobs": []}, None
+    monkeypatch.setattr(net, "fetch_json", boards)
+    entitlements.save_system({"discovery": {"registry": [{"name": "Sk", "ats": "greenhouse", "token": "sk"}]}})
+    setup_profile(fresh, experienced_text())
+    fresh.put("/api/preferences", json={"target_roles": ["Backend Engineer"]})
+    discovery._cache.clear()
+    first = wait_task(fresh, fresh.post("/api/discovery/run").json()["id"], timeout=120)["result"]
+    assert first["new"] == 1 and calls["detail"] == 1
+    discovery._cache.clear()
+    second = wait_task(fresh, fresh.post("/api/discovery/run").json()["id"], timeout=120)["result"]
+    assert second["already_known"] == 1 and second["new"] == 0 and calls["detail"] == 1   # no second detail download

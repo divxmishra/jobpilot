@@ -10,6 +10,8 @@ Rules (approved spec, Part 8):
 """
 from __future__ import annotations
 
+import contextvars
+import hashlib
 import re
 import threading
 import time
@@ -98,20 +100,25 @@ def _fetch_json(url: str):
 
 
 def list_source(c: dict, terms: set[str] | None = None, prefs: dict | None = None, *, approved: dict[str, str] | None = None,
-                collect: list | None = None) -> tuple[list[dict], str | None]:
+                collect: list | None = None, skip: set | None = None, counter: dict | None = None) -> tuple[list[dict], str | None]:
     """Return (extracted job dicts, error). Old/out-of-area listings are skipped before any detail request, so large
     boards stay cheap on the 512 MB server.
 
     Hybrid search: a listing is kept when its title matches the user's role keywords OR the AI approved the title
     (`approved`: lower-cased title -> reason). With `collect`, nothing is fetched in detail: every fresh, in-area title
-    is appended as (title, keyword_match) so the AI can review the non-keyword ones in one batch."""
+    is appended as (title, keyword_match) so the AI can review the non-keyword ones in one batch.
+    `skip`: {(source, external_id)} already saved for this user — skipped before any detail request (fast re-runs)."""
     prefs = prefs or {}
     ats, tok = c["ats"], (c.get("token") or "").strip()
 
-    def keep(title, loc, posted):
+    def keep(title, loc, posted, ext_id=None):
         if terms is None:
             return "keyword"
         if _too_old(posted) or not _location_ok(loc, prefs):
+            return None
+        if collect is None and skip and ext_id is not None and (ats, str(ext_id)) in skip:
+            if counter is not None:
+                counter["known"] = counter.get("known", 0) + 1
             return None
         kw = _relevant(title or "", terms)
         if collect is not None:
@@ -129,7 +136,7 @@ def list_source(c: dict, terms: set[str] | None = None, prefs: dict | None = Non
         if err:
             return [], err
         for j in (data or {}).get("jobs", []):
-            fb = keep(j.get("title"), (j.get("location") or {}).get("name"), j.get("first_published"))
+            fb = keep(j.get("title"), (j.get("location") or {}).get("name"), j.get("first_published"), j.get("id"))
             if not fb:
                 continue
             x = jx.from_greenhouse(tok, str(j.get("id")), j.get("absolute_url") or "")  # detail request for the full description
@@ -142,7 +149,7 @@ def list_source(c: dict, terms: set[str] | None = None, prefs: dict | None = Non
             return [], err
         for j in data or []:
             posted = datetime.fromtimestamp(j["createdAt"] / 1000, timezone.utc).isoformat() if j.get("createdAt") else None
-            fb = keep(j.get("text"), (j.get("categories") or {}).get("location"), posted)
+            fb = keep(j.get("text"), (j.get("categories") or {}).get("location"), posted, j.get("id"))
             if not fb:
                 continue
             x = jx.from_lever(tok, j.get("id"), j.get("hostedUrl") or "", data=j)
@@ -156,7 +163,7 @@ def list_source(c: dict, terms: set[str] | None = None, prefs: dict | None = Non
         for j in (data or {}).get("jobs", []):
             if j.get("isListed") is False:
                 continue
-            fb = keep(j.get("title"), j.get("location"), j.get("publishedAt"))
+            fb = keep(j.get("title"), j.get("location"), j.get("publishedAt"), j.get("id"))
             if not fb:
                 continue
             x = jx.from_ashby(tok, j.get("id"), j.get("jobUrl") or "", data=j)
@@ -170,7 +177,7 @@ def list_source(c: dict, terms: set[str] | None = None, prefs: dict | None = Non
             return [], err
         for j in (data or {}).get("jobs", []):
             posted = (j.get("publication_date") or "")[:10] or None
-            fb = keep(j.get("title"), j.get("candidate_required_location"), posted)
+            fb = keep(j.get("title"), j.get("candidate_required_location"), posted, j.get("id"))
             if not fb:
                 continue
             x = jx._empty("remotive", j.get("url") or "")
@@ -211,6 +218,25 @@ def _reevaluate_outdated(task) -> int:
     return len(ids)
 
 
+WORKERS = 8   # network-bound work in parallel; per-host politeness limits still apply (net.API_MIN_INTERVAL)
+
+
+def _parallel(fn, items):
+    """Run fn over items in a small thread pool, yielding results as they finish. Each task runs inside a copy of
+    the caller's context (signed-in user), and closes its thread's database connection afterwards."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    def wrapped(ctx, item):
+        try:
+            return ctx.run(fn, item)
+        finally:
+            db.close_thread_conn()
+    with ThreadPoolExecutor(max_workers=min(WORKERS, max(1, len(items)))) as ex:
+        futures = [ex.submit(wrapped, contextvars.copy_context(), it) for it in items]
+        for f in as_completed(futures):
+            yield f.result()
+
+
 _slots = threading.BoundedSemaphore(1)   # one discovery run at a time on the 512 MB free server (others wait their turn)
 
 
@@ -241,17 +267,22 @@ def _run(task=None, trigger: str = "manual") -> dict:
         processed = 0
         if not terms:
             plan = []
-        # ---- phase 1: list every source once; keyword-check titles (board responses are cached for phase 3)
+        # ---- phase 1: list every source once, in parallel; keyword-check titles (responses are cached for phase 3)
         failed: set[str] = set()
         others: dict[str, str] = {}          # lower-cased title -> original title (no keyword match)
-        for i, c in enumerate(plan):
-            if task and task.cancelled():
-                break
-            if task:
-                task.progress(0.05 + i / max(1, len(plan)) * 0.3, f"Scanning {c['name']} ({i + 1} of {len(plan)})")
-            stats["sources"] += 1
+        if task:
+            task.progress(0.05, f"Scanning {len(plan)} job sources")
+
+        def scan(c):
             seen: list = []
             _, err = list_source(c, terms, prefs, collect=seen)
+            return c, seen, err
+        done = 0
+        for c, seen, err in _parallel(scan, plan):
+            done += 1
+            if task:
+                task.progress(0.05 + done / max(1, len(plan)) * 0.25, f"Scanned {done} of {len(plan)} sources")
+            stats["sources"] += 1
             if err:
                 failed.add(c["name"])
                 stats["source_errors"] += 1
@@ -290,45 +321,72 @@ def _run(task=None, trigger: str = "manual") -> dict:
             stats["ai_status"], stats["search_mode"] = "ok", "hybrid (keywords + AI)"
         else:
             stats["ai_status"], stats["search_mode"] = "idle", "hybrid (keywords + AI) — no extra titles needed AI review"
-        # ---- phase 3: fetch details, score against the resume, keep only jobs scoring at least the minimum
-        for i, c in enumerate(plan):
+        # ---- phase 3: fetch new postings' details (in parallel), score them (in parallel), save those at the minimum or above
+        known = {(r["source"], str(r["external_id"])) for r in
+                 db.query("SELECT source, external_id FROM jobs WHERE user_id = ? AND external_id IS NOT NULL", (uid(),))}
+        # Postings that scored below the minimum for this exact profile + criteria are remembered (not saved) and skipped
+        # next time. The memory is dropped whenever the profile or criteria change, so they get re-scored then.
+        low_key = f"{(profile or {}).get('id')}|" + hashlib.sha256(str(sorted((k, str(v)) for k, v in prefs.items())).encode()).hexdigest()[:16]
+        low_mem = db.get_user_setting("discovery_low_seen", None) or {}
+        low_ids = set(map(tuple, low_mem.get("ids", []))) if low_mem.get("key") == low_key else set()
+        known |= low_ids
+        live = [c for c in plan if c["name"] not in failed]
+        if task and live:
+            task.progress(0.42, "Reading new job descriptions")
+
+        def details(c):
+            counter: dict = {}
+            listings, err = list_source(c, terms, prefs, approved=approved, skip=known, counter=counter)
+            return c, ([] if err else listings), counter.get("known", 0)
+        candidates: list[tuple[dict, dict]] = []
+        seen_ids: set = set()
+        for c, listings, n_known in _parallel(details, live):
+            stats["already_known"] = stats.get("already_known", 0) + n_known
+            for x in listings:
+                k = (x.get("source"), str(x.get("external_id")))
+                if x.get("external_id") and k in seen_ids:
+                    continue
+                seen_ids.add(k)
+                candidates.append((c, x))
+        stats["listed"] += len(candidates)
+        candidates.sort(key=lambda cx: sources.SOURCE_PRIORITY.get(cx[0]["ats"], 9))   # keep source priority order
+        if task and candidates:
+            task.progress(0.6, f"Matching {len(candidates)} new jobs against your resume")
+
+        def score(cx):
+            _, x = cx
+            return cx, (pipeline.assess(x, profile, vp=vp, prefs=prefs) if profile else None)
+        assessed = list(_parallel(score, candidates)) if candidates else []
+        order = {id(cx[1]): i for i, cx in enumerate(candidates)}
+        assessed.sort(key=lambda r: order[id(r[0][1])])
+        for (c, x), pre in assessed:
             if task and task.cancelled():
                 break
-            if processed >= max_per_run or c["name"] in failed:
-                continue
-            if task:
-                task.progress(0.4 + i / max(1, len(plan)) * 0.45, f"Matching jobs from {c['name']} ({i + 1} of {len(plan)})")
-            listings, err = list_source(c, terms, prefs, approved=approved)
-            if err:
-                continue
-            stats["listed"] += len(listings)
-            for x in listings:
-                if task and task.cancelled():
-                    break
-                if processed >= max_per_run:
-                    break
-                try:
-                    if profile and not pipeline.find_duplicate(x):
-                        pre = pipeline.assess(x, profile)
-                        if (pre["match"].get("score") or 0) < evaluation.MATCH_THRESHOLD:
-                            stats["skipped_low_score"] = stats.get("skipped_low_score", 0) + 1
-                            continue           # below the minimum: not saved at all
-                    job, dup = pipeline.ingest(x, trigger=f"discovery:{c['name']}")
-                    if x.get("found_by"):
-                        why = approved.get((x.get("title") or "").strip().lower()) if x["found_by"] == "ai" else None
-                        db.execute("UPDATE jobs SET found_by = ?, found_reason = ? WHERE id = ? AND user_id = ?",
-                                   (x["found_by"], why, job["id"], uid()))
-                    if dup:
-                        stats["duplicates"] += 1
-                    else:
-                        stats["new"] += 1
-                    job = pipeline.evaluate(job["id"])
-                    if job["status"] == "qualified" and not dup:
-                        stats["qualified"] += 1
-                    processed += 1
-                except Exception as e:
-                    stats["errors"].append(f"{x.get('title')}: {e}")
-                    audit.log("failure", "processing_error", f"Failed to process '{x.get('title')}': {e}", level="error")
+            if processed >= max_per_run:
+                break
+            try:
+                if pre is not None and (pre["match"].get("score") or 0) < evaluation.MATCH_THRESHOLD:
+                    stats["skipped_low_score"] = stats.get("skipped_low_score", 0) + 1
+                    if x.get("external_id"):
+                        low_ids.add((x.get("source"), str(x["external_id"])))
+                    continue           # below the minimum: not saved at all
+                job, dup = pipeline.ingest(x, trigger=f"discovery:{c['name']}")
+                if x.get("found_by"):
+                    why = approved.get((x.get("title") or "").strip().lower()) if x["found_by"] == "ai" else None
+                    db.execute("UPDATE jobs SET found_by = ?, found_reason = ? WHERE id = ? AND user_id = ?",
+                               (x["found_by"], why, job["id"], uid()))
+                if dup:
+                    stats["duplicates"] += 1
+                else:
+                    stats["new"] += 1
+                job = pipeline.evaluate(job["id"], pre=None if dup else pre)
+                if job["status"] == "qualified" and not dup:
+                    stats["qualified"] += 1
+                processed += 1
+            except Exception as e:
+                stats["errors"].append(f"{x.get('title')}: {e}")
+                audit.log("failure", "processing_error", f"Failed to process '{x.get('title')}': {e}", level="error")
+        db.set_user_setting("discovery_low_seen", {"key": low_key, "ids": [list(t) for t in list(low_ids)[-3000:]]})
         # Jobs from official boards that are no longer listed are re-checked individually before being marked Closed.
         if not (task and task.cancelled()):
             stale = db.query("SELECT id, source_url FROM jobs WHERE user_id = ? AND status IN ('qualified','shortlisted','needs_review') "

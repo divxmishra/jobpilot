@@ -2,6 +2,7 @@
 extract -> dedupe -> validate -> hard gates -> match -> decision -> reports."""
 from __future__ import annotations
 
+import copy
 import re
 import uuid
 
@@ -125,20 +126,37 @@ def role_rank(title: str | None, prefs: dict) -> int:
     return rank if best >= 0.5 else 99
 
 
-def assess(job: dict, profile: dict, user_confirmations: dict | None = None) -> dict:
-    """Pure evaluation of a job dict (nothing stored). Used for saved jobs and for 'Paste Job URL' previews."""
-    vp = ps.verified_view(profile)
-    prefs = ps.get_preferences()
+AI_REFINE_BAND = (30.0, 70.0)   # only borderline scores can change category after an AI re-read
+
+
+def assess(job: dict, profile: dict, user_confirmations: dict | None = None, *, vp: dict | None = None, prefs: dict | None = None) -> dict:
+    """Pure evaluation of a job dict (nothing stored). Used for saved jobs and for 'Paste Job URL' previews.
+    Rules run first; the AI re-reads the description only when the score is borderline (AI_REFINE_BAND) — a clear
+    9/10 or 1/10 can't change category, so asking the AI there only costs time and quota."""
+    vp = vp if vp is not None else ps.verified_view(profile)
+    prefs = prefs if prefs is not None else ps.get_preferences()
     custom_terms = [s["name"] for s in vp.get("skills", [])]
+    confirmations = user_confirmations or {}
+
+    def run(req):
+        elig = evaluation.evaluate_gates(job, req, vp, prefs, confirmations)
+        match = evaluation.compute_match(job, req, vp, prefs)
+        return elig, match
     req = rq.parse_requirements(job, custom_terms)
-    req = ai.refine_requirements(job, req)  # optional, consent- and budget-gated; falls back to deterministic
-    elig = evaluation.evaluate_gates(job, req, vp, prefs, user_confirmations or {})
-    match = evaluation.compute_match(job, req, vp, prefs)
+    elig, match = run(req)
+    hard_fail = any(g["result"] == "fail" for g in elig["gates"])
+    if not hard_fail and AI_REFINE_BAND[0] <= (match.get("score") or 0) <= AI_REFINE_BAND[1]:
+        refined = ai.refine_requirements(job, copy.deepcopy(req))   # optional, budget-gated; falls back to rules
+        if "ai" in (refined.get("method") or ""):
+            req = refined
+            elig, match = run(req)
     status, reason = evaluation.decide(job, elig, match, prefs)
     return {"requirements": req, "eligibility": elig, "match": match, "status": status, "reason": reason, "prefs": prefs}
 
 
-def evaluate(job_id: str) -> dict:
+def evaluate(job_id: str, pre: dict | None = None) -> dict:
+    """Score a stored job. `pre` = an assessment already computed for the same posting (discovery), so the work
+    isn't done twice."""
     job = get_job(job_id)
     if not job:
         raise LookupError("Job not found")
@@ -147,7 +165,7 @@ def evaluate(job_id: str) -> dict:
         db.execute("UPDATE jobs SET status = 'new', decision_reason = ?, updated_at = ? WHERE id = ? AND user_id = ?",
                    ("Waiting for a confirmed profile before evaluation", db.now_iso(), job_id, uid()))
         return get_job(job_id)
-    a = assess(job, profile, job["user_confirmations"])
+    a = pre if pre is not None and not job["user_confirmations"] else assess(job, profile, job["user_confirmations"])
     req, elig, match, status, reason, prefs = a["requirements"], a["eligibility"], a["match"], a["status"], a["reason"], a["prefs"]
     if job.get("decision") == "dismissed":
         status = "dismissed"
